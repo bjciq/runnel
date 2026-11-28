@@ -8,6 +8,7 @@ import io.github.xccxcxxc.runnel.data.AccountType
 import io.github.xccxcxxc.runnel.data.Prefs
 import io.github.xccxcxxc.runnel.data.SyncMode
 import io.github.xccxcxxc.runnel.sync.DemoData
+import io.github.xccxcxxc.runnel.sync.SyncProgress
 import io.github.xccxcxxc.runnel.sync.SyncState
 import io.github.xccxcxxc.runnel.sync.SyncWorker
 import io.github.xccxcxxc.runnel.sync.greader.GReaderApi
@@ -66,11 +67,25 @@ class AppGraph(val app: Application) {
     }
 
     /** 登录 GReader 兼容服务，成功后加账号、做首次同步（同步失败也保留账号，首页会显示原因）。 */
-    suspend fun addGReaderAccount(type: AccountType, server: String, username: String, password: String): Account {
+    suspend fun addGReaderAccount(
+        type: AccountType,
+        server: String,
+        username: String,
+        password: String,
+        onProgress: ((SyncProgress) -> Unit)? = null,
+    ): Account {
         val base = GReaderApi.normalizeBase(type, server)
         val token = GReaderApi(http, base).login(username, password)
         val account = prefs.addAccount(type, base, username, token)
-        session(account.id)!!.sync.sync()
+        val sync = session(account.id)!!.sync
+        val job = onProgress?.let { cb ->
+            scope.launch { sync.state.collect { s -> if (s is SyncState.Running) cb(s.progress) } }
+        }
+        try {
+            sync.sync()
+        } finally {
+            job?.cancel()
+        }
         scheduleBackgroundSync(account.id)
         return account
     }

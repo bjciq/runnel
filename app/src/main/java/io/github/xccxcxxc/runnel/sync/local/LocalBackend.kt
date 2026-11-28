@@ -12,6 +12,7 @@ import io.github.xccxcxxc.runnel.sync.AccountBackend
 import io.github.xccxcxxc.runnel.sync.FeedException
 import io.github.xccxcxxc.runnel.sync.FolderRef
 import io.github.xccxcxxc.runnel.sync.OpmlEntry
+import io.github.xccxcxxc.runnel.sync.SyncProgress
 import io.github.xccxcxxc.runnel.sync.ensureFolder
 import io.github.xccxcxxc.runnel.sync.normalizeUrl
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +39,7 @@ class LocalBackend(
     private val fetcher: FeedFetcher,
 ) : AccountBackend {
 
-    override suspend fun sync(progress: (String) -> Unit): Int {
+    override suspend fun sync(progress: (SyncProgress) -> Unit): Int {
         val feeds = db.feedDao().allFeeds().filter { !it.feedUrl.isNullOrBlank() }
         if (feeds.isEmpty()) return 0
         val states = db.localDao().states().associateBy { it.feedId }
@@ -46,7 +47,7 @@ class LocalBackend(
         val failed = AtomicInteger(0)
         val firstError = AtomicReference<String?>(null)
         val gate = Semaphore(PARALLEL)
-        progress("更新订阅源 0/${feeds.size}")
+        progress(SyncProgress("更新订阅源", 0, feeds.size))
         val added = coroutineScope {
             feeds.map { feed ->
                 async {
@@ -61,7 +62,7 @@ class LocalBackend(
                             recordError(feed, states[feed.id], message)
                             0
                         }
-                        progress("更新订阅源 ${done.incrementAndGet()}/${feeds.size}")
+                        progress(SyncProgress("更新订阅源", done.incrementAndGet(), feeds.size))
                         n
                     }
                 }

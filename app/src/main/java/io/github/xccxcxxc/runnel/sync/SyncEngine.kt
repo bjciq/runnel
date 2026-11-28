@@ -1,6 +1,7 @@
 package io.github.xccxcxxc.runnel.sync
 
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import io.github.xccxcxxc.runnel.data.AccountPrefs
 import io.github.xccxcxxc.runnel.data.db.FeedEntity
 import io.github.xccxcxxc.runnel.data.db.RunnelDatabase
@@ -11,15 +12,39 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
+/**
+ * 同步过程中的实时进度：[total] > 0 表示有明确总数（如 128/300），否则为不确定进度阶段（如“更新订阅列表”）。
+ */
+@Immutable
+data class SyncProgress(
+    val message: String,
+    val current: Int = 0,
+    val total: Int = 0,
+) {
+    /** 有明确总数时返回 0f..1f，否则为 null。 */
+    val fraction: Float? get() = if (total > 0) (current.toFloat() / total).coerceIn(0f, 1f) else null
+
+    /** 拼好的显示文字，例如 “下载文章 128/300” 或 “更新订阅列表”。 */
+    fun format(displayCurrent: Int = current): String =
+        if (total > 0) "$message ${displayCurrent.coerceIn(0, total)}/$total" else message
+
+    val label: String get() = format()
+}
+
 sealed interface SyncState {
     data object Idle : SyncState
-    data class Running(val message: String) : SyncState
+    data class Running(val progress: SyncProgress) : SyncState {
+        val message: String get() = progress.label
+
+        constructor(message: String, current: Int = 0, total: Int = 0) : this(SyncProgress(message, current, total))
+    }
     data class Failed(val message: String) : SyncState
 }
 
@@ -84,9 +109,11 @@ class SyncEngine(
     suspend fun sync(): Result<Int> {
         if (!mutex.tryLock()) return Result.success(0)
         return try {
-            _state.value = SyncState.Running("正在同步")
+            _state.value = SyncState.Running(SyncProgress("正在同步"))
             val added = withContext(Dispatchers.IO) {
-                backend.sync { _state.value = SyncState.Running(it) }.also { cleanup() }
+                backend.sync { next ->
+                    _state.update { prev -> SyncState.Running(mergeProgress((prev as? SyncState.Running)?.progress, next)) }
+                }.also { cleanup() }
             }
             val now = System.currentTimeMillis()
             prefs.lastSyncAt = now
@@ -136,5 +163,16 @@ class SyncEngine(
     companion object {
         private const val TAG = "RunnelSync"
         const val SQL_CHUNK = 500
+
+        /** 同一阶段并发上报时保证计数只增不减，避免后写覆盖先写导致数字短暂回跳。 */
+        internal fun mergeProgress(prev: SyncProgress?, next: SyncProgress): SyncProgress {
+            if (prev != null &&
+                prev.message == next.message &&
+                prev.total == next.total &&
+                next.total > 0 &&
+                next.current < prev.current
+            ) return prev
+            return next
+        }
     }
 }

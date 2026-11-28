@@ -51,8 +51,10 @@ import io.github.xccxcxxc.runnel.ui.components.GroupedSection
 import io.github.xccxcxxc.runnel.ui.components.RowDivider
 import io.github.xccxcxxc.runnel.ui.components.RunnelIcons
 import io.github.xccxcxxc.runnel.ui.components.pressHighlight
+import io.github.xccxcxxc.runnel.ui.components.rememberDisplayedCount
 import io.github.xccxcxxc.runnel.ui.home.accountIcon
 import io.github.xccxcxxc.runnel.ui.theme.Runnel
+import io.github.xccxcxxc.runnel.sync.SyncProgress
 import io.github.xccxcxxc.runnel.sync.isPublicCleartext
 import kotlinx.coroutines.launch
 
@@ -164,17 +166,20 @@ fun LoginScreen(type: AccountType, onBack: () -> Unit, onAdded: (Account) -> Uni
     var user by rememberSaveable { mutableStateOf("") }
     var pass by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var syncProgress by remember { mutableStateOf<SyncProgress?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     fun login() {
         if (busy) return
         busy = true
+        syncProgress = null
         error = null
         scope.launch {
-            runCatching { graph.addGReaderAccount(type, server, user, pass) }
+            runCatching { graph.addGReaderAccount(type, server, user, pass) { syncProgress = it } }
                 .onSuccess(onAdded)
                 .onFailure { error = it.message ?: it.javaClass.simpleName }
             busy = false
+            syncProgress = null
         }
     }
 
@@ -211,8 +216,10 @@ fun LoginScreen(type: AccountType, onBack: () -> Unit, onAdded: (Account) -> Uni
             Text(it, style = Runnel.type.footnote, color = colors.destructive, modifier = Modifier.padding(horizontal = 32.dp, vertical = 10.dp))
         }
         Spacer(Modifier.height(20.dp))
+        val liveProgress = syncProgress
+        val busyLabel = if (liveProgress != null) liveProgress.format(rememberDisplayedCount(liveProgress)) else "正在连接…"
         PrimaryButton(
-            text = if (busy) "正在连接…" else "登录",
+            text = if (busy) busyLabel else "登录",
             busy = busy,
             enabled = server.isNotBlank() && user.isNotBlank() && pass.isNotBlank(),
             modifier = Modifier.testTag("login_button"),

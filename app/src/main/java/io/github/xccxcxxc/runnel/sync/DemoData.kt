@@ -126,7 +126,7 @@ class DemoBackend(private val db: RunnelDatabase) : AccountBackend {
     override val canManageFeeds get() = false
     override val findsIcons get() = false
 
-    override suspend fun sync(progress: (String) -> Unit): Int = DemoData.addFresh(db, 3)
+    override suspend fun sync(progress: (SyncProgress) -> Unit): Int = DemoData.addFresh(db, 3)
 
     override suspend fun addFeed(input: String, folder: FolderRef?) = throw FeedException("演示数据不能添加订阅")
 

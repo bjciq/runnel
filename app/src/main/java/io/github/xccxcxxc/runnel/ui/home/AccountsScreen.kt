@@ -25,11 +25,13 @@ import io.github.xccxcxxc.runnel.AppGraph
 import io.github.xccxcxxc.runnel.Graph
 import io.github.xccxcxxc.runnel.data.Account
 import io.github.xccxcxxc.runnel.data.AccountType
+import io.github.xccxcxxc.runnel.sync.SyncProgress
 import io.github.xccxcxxc.runnel.sync.SyncState
 import io.github.xccxcxxc.runnel.ui.components.BarButton
 import io.github.xccxcxxc.runnel.ui.components.LargeTitleList
 import io.github.xccxcxxc.runnel.ui.components.RunnelIcons
 import io.github.xccxcxxc.runnel.ui.components.pressHighlight
+import io.github.xccxcxxc.runnel.ui.components.rememberDisplayedCount
 import io.github.xccxcxxc.runnel.ui.nav.LocalNavEntry
 import io.github.xccxcxxc.runnel.ui.theme.Runnel
 import kotlinx.coroutines.CoroutineScope
@@ -42,7 +44,9 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 
 @Immutable
-data class AccountRow(val account: Account, val unread: Int, val syncing: Boolean)
+data class AccountRow(val account: Account, val unread: Int, val syncProgress: SyncProgress?) {
+    val syncing: Boolean get() = syncProgress != null
+}
 
 class AccountsState(graph: AppGraph, scope: CoroutineScope) {
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -51,11 +55,11 @@ class AccountsState(graph: AppGraph, scope: CoroutineScope) {
         val perAccount = list.mapNotNull { a ->
             val s = graph.session(a.id) ?: return@mapNotNull null
             combine(s.db.articleDao().observeUnreadTotal(), s.sync.state, s.account) { unread, sync, account ->
-                AccountRow(account, unread, sync is SyncState.Running)
+                AccountRow(account, unread, (sync as? SyncState.Running)?.progress)
             }
         }
         combine(perAccount) { it.toList() }
-    }.stateIn(scope, SharingStarted.Eagerly, graph.accounts.value.map { AccountRow(it, 0, false) })
+    }.stateIn(scope, SharingStarted.Eagerly, graph.accounts.value.map { AccountRow(it, 0, null) })
 }
 
 /** 账号列表（根页面，照 Reeder）：每个账号一行，显示未读数；点进去是这个账号的订阅源。 */
@@ -66,13 +70,15 @@ fun AccountsScreen(onOpen: (String) -> Unit, onSettings: () -> Unit, onAdd: () -
     val state = entry.retain("accounts") { AccountsState(graph, entry.scope) }
     val rows by state.rows.collectAsStateWithLifecycle()
     val settings by graph.prefs.settings.collectAsStateWithLifecycle()
+    val activeProgress = rows.firstNotNullOfOrNull { it.syncProgress }
     LargeTitleList(
         title = "账号",
         listState = rememberLazyListState(),
         listModifier = Modifier.testTag("accounts_list"),
         navigation = { BarButton(RunnelIcons.Settings, "设置", onClick = onSettings) },
         actions = { BarButton(RunnelIcons.Plus, "添加账号", onClick = onAdd) },
-        refreshing = rows.any { it.syncing },
+        refreshing = activeProgress != null,
+        syncProgress = activeProgress,
         onRefresh = { graph.prefs.accounts.value.forEach { a -> graph.session(a.id)?.sync?.requestSync() } },
     ) {
         item(key = "top", contentType = "spacer") { Spacer(Modifier.height(8.dp)) }
@@ -86,6 +92,8 @@ fun AccountsScreen(onOpen: (String) -> Unit, onSettings: () -> Unit, onAdd: () -
 private fun AccountRowView(row: AccountRow, showCount: Boolean, onClick: () -> Unit) {
     val colors = Runnel.colors
     val a = row.account
+    val liveProgress = row.syncProgress
+    val subtitleText = if (liveProgress != null) liveProgress.format(rememberDisplayedCount(liveProgress)) else accountSubtitle(a)
     Row(
         Modifier.fillMaxWidth().pressHighlight(onClick).height(64.dp).padding(horizontal = 20.dp).testTag("account_${a.id}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -94,7 +102,13 @@ private fun AccountRowView(row: AccountRow, showCount: Boolean, onClick: () -> U
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(a.displayName, style = Runnel.type.headline, color = colors.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(accountSubtitle(a), style = Runnel.type.footnote, color = colors.secondaryLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                subtitleText,
+                style = if (liveProgress != null) Runnel.type.footnote.copy(fontFeatureSettings = "tnum") else Runnel.type.footnote,
+                color = if (liveProgress != null) colors.accent else colors.secondaryLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         if (showCount && row.unread > 0) {
             Text(row.unread.toString(), style = Runnel.type.body, color = colors.secondaryLabel, modifier = Modifier.padding(start = 12.dp))

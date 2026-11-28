@@ -486,6 +486,7 @@ fun ArticleListScreen(
             }
         },
         refreshing = sync is SyncState.Running,
+        syncProgress = (sync as? SyncState.Running)?.progress,
         onRefresh = { account.sync.requestSync() },
         bottomBar = {
             FilterBottomBar(
@@ -530,7 +531,7 @@ fun ArticleListScreen(
                 )
             }
             AnimatedVisibility(
-                visible = state.newCount > 0,
+                visible = state.newCount > 0 && sync !is SyncState.Running,
                 enter = fadeIn() + scaleIn(initialScale = 0.8f),
                 exit = fadeOut() + scaleOut(targetScale = 0.8f),
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = top),

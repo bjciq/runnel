@@ -1,5 +1,7 @@
 package io.github.xccxcxxc.runnel.ui.components
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.OverscrollEffect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberOverscrollEffect
@@ -30,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -40,6 +43,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.xccxcxxc.runnel.perf.PerfMonitor
+import io.github.xccxcxxc.runnel.sync.SyncProgress
 import io.github.xccxcxxc.runnel.ui.theme.Runnel
 import io.github.xccxcxxc.runnel.ui.theme.listFling
 
@@ -64,6 +68,7 @@ fun LargeTitleList(
     actions: @Composable RowScope.() -> Unit = {},
     bottomBar: (@Composable () -> Unit)? = null,
     refreshing: Boolean = false,
+    syncProgress: SyncProgress? = null,
     onRefresh: (() -> Unit)? = null,
     overlay: @Composable BoxScope.() -> Unit = {},
     titleExtra: (@Composable () -> Unit)? = null,
@@ -97,12 +102,15 @@ fun LargeTitleList(
         }
     }
 
+    val hasSyncBanner = refreshing && syncProgress != null
+    val bannerSpace by animateDpAsState(if (hasSyncBanner) SyncBannerHeight else 0.dp, tween(180), label = "syncBanner")
+
     Box(modifier.fillMaxSize().background(background)) {
         val list: @Composable () -> Unit = {
             LazyColumn(
                 state = listState,
                 modifier = listModifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = statusTop + BarHeight, bottom = bottomPad),
+                contentPadding = PaddingValues(top = statusTop + BarHeight + bannerSpace, bottom = bottomPad),
                 flingBehavior = listFling(),
                 overscrollEffect = overscrollEffect,
             ) {
@@ -136,19 +144,25 @@ fun LargeTitleList(
                 onRefresh = onRefresh,
                 state = state,
                 indicator = {
-                    PullToRefreshDefaults.Indicator(
-                        state = state,
-                        isRefreshing = refreshing,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = statusTop + BarHeight),
-                        containerColor = Runnel.colors.cell,
-                        color = Runnel.colors.accent,
-                    )
+                    if (!hasSyncBanner) {
+                        PullToRefreshDefaults.Indicator(
+                            state = state,
+                            isRefreshing = refreshing,
+                            modifier = Modifier.align(Alignment.TopCenter).padding(top = statusTop + BarHeight),
+                            containerColor = Runnel.colors.cell,
+                            color = Runnel.colors.accent,
+                        )
+                    }
                 },
             ) { list() }
         } else {
             list()
         }
         TopBar(title, collapse, Modifier.align(Alignment.TopCenter), navigation, actions)
+        SyncStatusStrip(
+            progress = if (hasSyncBanner) syncProgress else null,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = statusTop + BarHeight),
+        )
         if (bottomBar != null) Box(Modifier.align(Alignment.BottomCenter)) { bottomBar() }
         overlay()
     }

@@ -14,14 +14,20 @@ import io.github.xccxcxxc.runnel.data.db.inTransaction
 import io.github.xccxcxxc.runnel.sync.AccountBackend
 import io.github.xccxcxxc.runnel.sync.FolderRef
 import io.github.xccxcxxc.runnel.sync.SyncEngine
+import io.github.xccxcxxc.runnel.sync.SyncProgress
 import io.github.xccxcxxc.runnel.sync.ensureFolder
 import io.github.xccxcxxc.runnel.sync.normalizeUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * FreshRSS / Miniflux 等 Google Reader API 服务器：服务端负责抓取订阅，客户端只做同步。
@@ -41,19 +47,23 @@ class GReaderBackend(
 
     private fun api() = GReaderApi(http, account.apiBase, token())
 
-    override suspend fun sync(progress: (String) -> Unit): Int {
+    override suspend fun sync(progress: (SyncProgress) -> Unit): Int {
         val api = api()
         pushPending(api, progress)
 
-        progress("更新订阅列表")
+        progress(SyncProgress("更新订阅列表"))
         syncSubscriptions(api)
 
-        progress("同步文章状态")
+        progress(SyncProgress("同步文章状态"))
         val syncStartSec = System.currentTimeMillis() / 1000
-        val unread = api.itemIds(Streams.READING_LIST, exclude = Streams.READ, limit = MAX_UNREAD_IDS)
+        val unread = api.itemIds(Streams.READING_LIST, exclude = Streams.READ, limit = MAX_UNREAD_IDS) {
+            progress(SyncProgress("获取未读列表（$it）"))
+        }
         val starred = api.itemIds(Streams.STARRED, limit = MAX_STARRED_IDS)
         val since = prefs.lastSyncServerSec.takeIf { it > 0 }?.minus(3600)
-        val recent = api.itemIds(Streams.READING_LIST, limit = if (since == null) FIRST_SYNC_RECENT else 5_000, newerThanSec = since)
+        val recent = api.itemIds(Streams.READING_LIST, limit = if (since == null) FIRST_SYNC_RECENT else 5_000, newerThanSec = since) {
+            progress(SyncProgress("获取近期文章（$it）"))
+        }
 
         val articleDao = db.articleDao()
         val local = articleDao.allIds().toHashSet()
@@ -65,13 +75,13 @@ class GReaderBackend(
         val missing = wanted.filter { it !in local }
         val added = downloadArticles(api, missing, progress)
 
-        progress("整理")
+        progress(SyncProgress("整理"))
         reconcileFlags(unread, starred, unreadComplete = unread.size < MAX_UNREAD_IDS)
         prefs.lastSyncServerSec = syncStartSec
         return added
     }
 
-    override suspend fun pushPending(progress: ((String) -> Unit)?) = pushPending(api(), progress)
+    override suspend fun pushPending(progress: ((SyncProgress) -> Unit)?) = pushPending(api(), progress)
 
     /** 订阅一个新源；填网站首页地址也可以，FreshRSS 和 Miniflux 都会从网页里找到订阅地址。之后由调用方同步一次。 */
     override suspend fun addFeed(input: String, folder: FolderRef?) {
@@ -137,27 +147,57 @@ class GReaderBackend(
         }
     }
 
-    /** 分块并发下载正文，HTML 清洗放在 Default 线程池。 */
-    private suspend fun downloadArticles(api: GReaderApi, ids: List<Long>, progress: (String) -> Unit): Int {
+    /**
+     * 小块流水线并发下载并清洗正文：网络请求与 HTML 清洗并行推进，每处理完一篇立即上报进度，
+     * 避免一次性等满 300 篇导致进度长时间停在 0。
+     */
+    internal suspend fun downloadArticles(api: GReaderApi, ids: List<Long>, progress: (SyncProgress) -> Unit): Int {
         if (ids.isEmpty()) return 0
         val articleDao = db.articleDao()
-        var done = 0
-        var added = 0
+        val total = ids.size
+        val done = AtomicInteger(0)
+        val added = AtomicInteger(0)
+        val netGate = Semaphore(PARALLEL)
+        val inFlightGate = Semaphore(PARALLEL * 2)
+        val dbMutex = Mutex()
         val now = System.currentTimeMillis()
-        for (group in ids.chunked(CONTENT_CHUNK * PARALLEL)) {
-            progress("下载文章 $done/${ids.size}")
-            val items = coroutineScope {
-                group.chunked(CONTENT_CHUNK).map { chunk -> async { api.contents(chunk) } }.awaitAll().flatten()
-            }
-            val converted = withContext(Dispatchers.Default) { items.mapNotNull { toEntities(it, now) } }
-            db.inTransaction {
-                articleDao.insertArticles(converted.map { it.first })
-                articleDao.insertContents(converted.map { it.second })
-            }
-            done += group.size
-            added += converted.size
+        val chunkSize = chunkSizeFor(total)
+        progress(SyncProgress("下载文章", 0, total))
+        coroutineScope {
+            ids.chunked(chunkSize).map { chunk ->
+                async {
+                    inFlightGate.withPermit {
+                        val items = netGate.withPermit { api.contents(chunk) }
+                        var reportedInChunk = 0
+                        val converted = withContext(Dispatchers.Default) {
+                            ArrayList<Pair<ArticleEntity, ArticleContentEntity>>(items.size).also { out ->
+                                for (item in items) {
+                                    toEntities(item, now)?.let { out += it }
+                                    if (reportedInChunk < chunk.size) {
+                                        reportedInChunk++
+                                        progress(SyncProgress("下载文章", done.incrementAndGet(), total))
+                                    }
+                                }
+                            }
+                        }
+                        val rest = chunk.size - reportedInChunk
+                        if (rest > 0) {
+                            progress(SyncProgress("下载文章", done.addAndGet(rest), total))
+                        }
+                        if (converted.isNotEmpty()) {
+                            dbMutex.withLock {
+                                db.inTransaction {
+                                    articleDao.insertArticles(converted.map { it.first })
+                                    articleDao.insertContents(converted.map { it.second })
+                                }
+                            }
+                            added.addAndGet(converted.size)
+                        }
+                    }
+                }
+            }.awaitAll()
         }
-        return added
+        return added.get()
     }
 
     private suspend fun reconcileFlags(unread: List<Long>, starred: List<Long>, unreadComplete: Boolean) {
@@ -201,11 +241,11 @@ class GReaderBackend(
      * 只有完整同步里才显示进度（[progress] 非空）：[SyncEngine.scheduleFlush] 的后台提交不能改同步状态，
      * 否则没人把它改回 Idle，列表顶上会一直转圈。
      */
-    private suspend fun pushPending(api: GReaderApi, progress: ((String) -> Unit)?) {
+    private suspend fun pushPending(api: GReaderApi, progress: ((SyncProgress) -> Unit)?) {
         val pendingDao = db.pendingDao()
         val actions = pendingDao.all()
         if (actions.isEmpty()) return
-        progress?.invoke("提交本地操作")
+        progress?.invoke(SyncProgress("提交本地操作"))
         val read = LinkedHashMap<Long, Boolean>()
         val star = LinkedHashMap<Long, Boolean>()
         for (a in actions) when (a.action) {
@@ -226,9 +266,15 @@ class GReaderBackend(
         private const val MAX_UNREAD_FETCH = 5_000
         private const val MAX_STARRED_IDS = 10_000
         private const val FIRST_SYNC_RECENT = 500
-        private const val CONTENT_CHUNK = 100
         private const val PARALLEL = 3
         private const val EDIT_CHUNK = 250
+
+        /** 按总量挑单次请求块大小：小批量尽快出第一批进度，大批量兼顾请求次数。 */
+        internal fun chunkSizeFor(total: Int): Int = when {
+            total <= 30 -> 10
+            total <= 600 -> 20
+            else -> 40
+        }
 
         /**
          * 服务端给的图标地址常带着服务端自己配置的 BASE_URL（Miniflux 没配时就是 http://localhost），

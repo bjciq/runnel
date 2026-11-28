@@ -160,10 +160,10 @@ fun HomeScreen(
     var sortMenuOpen by remember { mutableStateOf(false) }
 
     val title = account.displayName
+    val syncProgress = (sync as? SyncState.Running)?.progress
     val subtitle = when (val s = sync) {
-        is SyncState.Running -> s.message
         is SyncState.Failed -> "同步失败：${s.message}"
-        SyncState.Idle -> syncedAgo(lastSync)
+        else -> syncedAgo(lastSync)
     }
     LargeTitleList(
         title = title,
@@ -178,6 +178,7 @@ fun HomeScreen(
             if (canManage) BarButton(RunnelIcons.Plus, "添加订阅", onClick = onAdd)
         },
         refreshing = sync is SyncState.Running,
+        syncProgress = syncProgress,
         onRefresh = { session.sync.requestSync() },
         bottomBar = { FilterBottomBar(model.filter, onChange = { state.filter.value = it }) },
         overlay = {

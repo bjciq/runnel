@@ -54,6 +54,7 @@ class GReaderApi(
         exclude: String? = null,
         limit: Int = 10_000,
         newerThanSec: Long? = null,
+        onPage: ((Int) -> Unit)? = null,
     ): List<Long> {
         val out = ArrayList<Long>()
         var continuation: String? = null
@@ -70,6 +71,7 @@ class GReaderApi(
             val refs = GReaderJson.decodeFromString<ItemRefs>(text)
             refs.itemRefs.mapTo(out) { ItemIds.parse(it.id) }
             continuation = refs.continuation?.takeIf { it.isNotBlank() && refs.itemRefs.isNotEmpty() }
+            if (continuation != null && out.size < limit) onPage?.invoke(out.size)
         } while (continuation != null && out.size < limit)
         return out
     }

@@ -19,11 +19,11 @@ interface AccountBackend {
     /** 找订阅源自己的网站图标（[IconFinder]）。 */
     val findsIcons: Boolean get() = true
 
-    /** 一次完整同步，返回新增文章数。[progress] 更新同步状态文字。 */
-    suspend fun sync(progress: (String) -> Unit): Int
+    /** 一次完整同步，返回新增文章数。[progress] 更新同步状态与实时进度。 */
+    suspend fun sync(progress: (SyncProgress) -> Unit): Int
 
     /** 提交离线队列里的已读/星标操作（[queuesActions] 为 true 时才会调用）。 */
-    suspend fun pushPending(progress: ((String) -> Unit)?) {}
+    suspend fun pushPending(progress: ((SyncProgress) -> Unit)?) {}
 
     /** 添加订阅（[input] 可以是订阅源地址或网站首页），放进文件夹 [folder]（null = 不放）。 */
     suspend fun addFeed(input: String, folder: FolderRef?)
