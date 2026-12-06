@@ -1,41 +1,28 @@
 package io.github.xccxcxxc.runnel.sync
 
+import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import androidx.work.*
+import io.github.xccxcxxc.runnel.Graph
 import io.github.xccxcxxc.runnel.data.AccountPrefs
-import io.github.xccxcxxc.runnel.data.db.FeedEntity
-import io.github.xccxcxxc.runnel.data.db.RunnelDatabase
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
+import io.github.xccxcxxc.runnel.data.db.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.*
+import okhttp3.*
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
+import org.jsoup.parser.Parser
+import java.io.ByteArrayInputStream
+import java.net.URI
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
-/**
- * 同步过程中的实时进度：[total] > 0 表示有明确总数（如 128/300），否则为不确定进度阶段（如“更新订阅列表”）。
- */
 @Immutable
-data class SyncProgress(
-    val message: String,
-    val current: Int = 0,
-    val total: Int = 0,
-) {
-    /** 有明确总数时返回 0f..1f，否则为 null。 */
+data class SyncProgress(val message: String, val current: Int = 0, val total: Int = 0) {
     val fraction: Float? get() = if (total > 0) (current.toFloat() / total).coerceIn(0f, 1f) else null
-
-    /** 拼好的显示文字，例如 “下载文章 128/300” 或 “更新订阅列表”。 */
-    fun format(displayCurrent: Int = current): String =
-        if (total > 0) "$message ${displayCurrent.coerceIn(0, total)}/$total" else message
-
+    fun format(displayCurrent: Int = current): String = if (total > 0) "$message ${displayCurrent.coerceIn(0, total)}/$total" else message
     val label: String get() = format()
 }
 
@@ -43,155 +30,307 @@ sealed interface SyncState {
     data object Idle : SyncState
     data class Running(val progress: SyncProgress) : SyncState {
         val message: String get() = progress.label
-
         constructor(message: String, current: Int = 0, total: Int = 0) : this(SyncProgress(message, current, total))
     }
     data class Failed(val message: String) : SyncState
 }
 
-/**
- * 一个账号的同步引擎：同步状态、同一时间只跑一次、离线操作的延迟提交、同步后的清理和找图标。
- * 具体怎么同步由 [backend] 决定（服务器 / 本机抓取 / 演示数据）。
- */
+interface AccountBackend {
+    val queuesActions: Boolean get() = false
+    val canManageFeeds: Boolean get() = true
+    val findsIcons: Boolean get() = true
+    suspend fun sync(progress: (SyncProgress) -> Unit): Int
+    suspend fun pushPending(progress: ((SyncProgress) -> Unit)?) {}
+    suspend fun addFeed(input: String, folder: FolderRef?)
+    suspend fun editFeed(feed: FeedEntity, title: String, folder: FolderRef?)
+    suspend fun unsubscribe(feed: FeedEntity)
+}
+
+data class FolderRef(val id: String, val title: String) {
+    companion object {
+        const val LABEL_PREFIX = "user/-/label/"
+        fun named(title: String) = FolderRef(LABEL_PREFIX + title.trim(), title.trim())
+    }
+}
+
+class FeedException(message: String) : Exception(message)
+
+fun normalizeUrl(input: String): String = input.trim().let { if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it" }
+
+suspend fun RunnelDatabase.ensureFolder(folder: FolderRef) {
+    val dao = feedDao()
+    if (dao.allFolders().none { it.id == folder.id }) dao.upsertFolders(listOf(FolderEntity(folder.id, folder.title, dao.nextFolderIndex())))
+}
+
 class SyncEngine(
-    private val db: RunnelDatabase,
-    private val prefs: AccountPrefs,
-    private val backend: AccountBackend,
-    private val http: OkHttpClient,
-    private val scope: CoroutineScope,
-    /** 同步成功后调用（离线图片在这里开始预下载，不拖慢同步）。 */
-    private val afterSync: () -> Unit = {},
+    private val db: RunnelDatabase, private val prefs: AccountPrefs, private val backend: AccountBackend,
+    private val http: OkHttpClient, private val scope: CoroutineScope, private val afterSync: () -> Unit = {},
 ) {
-    private val mutex = Mutex()
-    private val syncLock = Any()
+    private val mutex = Mutex(); private val syncLock = Any()
     private var activeSync: CompletableDeferred<Result<Int>>? = null
-    private val _state = MutableStateFlow<SyncState>(SyncState.Idle)
-    val state: StateFlow<SyncState> = _state.asStateFlow()
-
-    private val _lastSyncAt = MutableStateFlow(prefs.lastSyncAt)
-    val lastSyncAt: StateFlow<Long> = _lastSyncAt.asStateFlow()
-
-    /** 每次同步插入新文章后加一，列表据此显示“N 篇新文章”。 */
-    private val _dataVersion = MutableStateFlow(0L)
-    val dataVersion: StateFlow<Long> = _dataVersion.asStateFlow()
-
+    private val _state = MutableStateFlow<SyncState>(SyncState.Idle); val state: StateFlow<SyncState> = _state.asStateFlow()
+    private val _lastSyncAt = MutableStateFlow(prefs.lastSyncAt); val lastSyncAt: StateFlow<Long> = _lastSyncAt.asStateFlow()
+    private val _dataVersion = MutableStateFlow(0L); val dataVersion: StateFlow<Long> = _dataVersion.asStateFlow()
     private var flushJob: Job? = null
-
     val queuesActions: Boolean get() = backend.queuesActions
     val canManageFeeds: Boolean get() = backend.canManageFeeds
 
-    fun requestSync() {
-        scope.launch { sync() }
-    }
+    fun requestSync() { scope.launch { sync() } }
+    fun requestSyncAfterCurrent() { scope.launch { synchronized(syncLock) { activeSync }?.runCatching { await() }; sync() } }
+    fun syncIfStale(maxAgeMs: Long = 10 * 60_000L) { if (System.currentTimeMillis() - prefs.lastSyncAt > maxAgeMs) requestSync() }
 
-    /** 正在同步时等它结束再同步一次（导入 OPML 后，新订阅源要被抓到）。 */
-    fun requestSyncAfterCurrent() {
-        scope.launch {
-            synchronized(syncLock) { activeSync }?.runCatching { await() }
-            sync()
-        }
-    }
-
-    /** 回到前台时调用：距上次同步超过 [maxAgeMs] 才同步。 */
-    fun syncIfStale(maxAgeMs: Long = 10 * 60_000L) {
-        if (System.currentTimeMillis() - prefs.lastSyncAt > maxAgeMs) requestSync()
-    }
-
-    /** 本地标记后延迟几秒批量提交，不等完整同步。 */
     fun scheduleFlush() {
         if (!backend.queuesActions) return
         flushJob?.cancel()
         flushJob = scope.launch {
             delay(3_000)
-            runCatching { mutex.withLock { withContext(Dispatchers.IO) { backend.pushPending(null) } } }
-                .onFailure { Log.w(TAG, "flush pending failed", it) }
+            runCatching { mutex.withLock { withContext(Dispatchers.IO) { backend.pushPending(null) } } }.onFailure { Log.w(TAG, "flush pending failed", it) }
         }
     }
 
-    /** 返回新增文章数；若已有同步正在进行，则等待并复用该次同步结果。 */
     suspend fun sync(): Result<Int> {
-        val (deferred, isLeader) = synchronized(syncLock) {
-            val existing = activeSync
-            if (existing != null) existing to false
-            else CompletableDeferred<Result<Int>>().also { activeSync = it } to true
-        }
+        val (deferred, isLeader) = synchronized(syncLock) { activeSync?.let { it to false } ?: (CompletableDeferred<Result<Int>>().also { activeSync = it } to true) }
         if (!isLeader) return deferred.await()
         return try {
             val result = mutex.withLock {
                 try {
                     _state.value = SyncState.Running(SyncProgress("正在同步"))
                     val added = withContext(Dispatchers.IO) {
-                        backend.sync { next ->
-                            _state.update { prev -> SyncState.Running(mergeProgress((prev as? SyncState.Running)?.progress, next)) }
-                        }.also { cleanup() }
+                        backend.sync { next -> _state.update { prev -> SyncState.Running(mergeProgress((prev as? SyncState.Running)?.progress, next)) } }.also { cleanup() }
                     }
                     val now = System.currentTimeMillis()
-                    prefs.lastSyncAt = now
-                    _lastSyncAt.value = now
+                    prefs.lastSyncAt = now; _lastSyncAt.value = now
                     if (added > 0) _dataVersion.value++
                     _state.value = SyncState.Idle
-                    // 图标在后台慢慢找，不拖慢同步
                     if (backend.findsIcons) scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
                     afterSync()
                     Result.success(added)
                 } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    if (e is CancellationException) throw e
                     Log.w(TAG, "sync failed", e)
                     _state.value = SyncState.Failed(e.message ?: e.javaClass.simpleName)
                     Result.failure(e)
                 }
             }
-            deferred.complete(result)
-            result
+            deferred.complete(result); result
         } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
-            throw t
+            deferred.completeExceptionally(t); throw t
         } finally {
-            synchronized(syncLock) {
-                if (activeSync === deferred) activeSync = null
-            }
+            synchronized(syncLock) { if (activeSync === deferred) activeSync = null }
         }
     }
 
-    /** 添加订阅（可指定文件夹）。服务器账号之后同步一次，新源和它的文章才会出现在首页；本机账号添加时已经抓好。 */
     suspend fun addFeed(input: String, folder: FolderRef?) {
         withContext(Dispatchers.IO) { backend.addFeed(input, folder) }
-        if (backend.queuesActions) {
-            requestSync()
-        } else if (backend.findsIcons) {
-            scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
-        }
+        if (backend.queuesActions) requestSync() else if (backend.findsIcons) scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
     }
 
-    suspend fun editFeed(feed: FeedEntity, title: String, folder: FolderRef?) {
-        withContext(Dispatchers.IO) { backend.editFeed(feed, title, folder) }
-    }
-
-    suspend fun unsubscribe(feed: FeedEntity) {
-        withContext(Dispatchers.IO) { backend.unsubscribe(feed) }
-    }
+    suspend fun editFeed(feed: FeedEntity, title: String, folder: FolderRef?) = withContext(Dispatchers.IO) { backend.editFeed(feed, title, folder) }
+    suspend fun unsubscribe(feed: FeedEntity) = withContext(Dispatchers.IO) { backend.unsubscribe(feed) }
 
     private suspend fun cleanup() {
-        val articleDao = db.articleDao()
+        val dao = db.articleDao()
         val keepDays = prefs.settings.value.keepDays
-        // -1 = 一直保留已读文章；0 = 不保留
-        if (keepDays >= 0) articleDao.deleteOldRead(System.currentTimeMillis() - keepDays * 24L * 3600_000L)
-        articleDao.deleteOrphanContent()
+        if (keepDays >= 0) dao.deleteOldRead(System.currentTimeMillis() - keepDays * 24L * 3600_000L)
+        dao.deleteOrphanContent()
     }
 
     companion object {
         private const val TAG = "RunnelSync"
         const val SQL_CHUNK = 500
+        internal fun mergeProgress(prev: SyncProgress?, next: SyncProgress): SyncProgress =
+            if (prev != null && prev.message == next.message && prev.total == next.total && next.total > 0 && next.current < prev.current) prev else next
+    }
+}
 
-        /** 同一阶段并发上报时保证计数只增不减，避免后写覆盖先写导致数字短暂回跳。 */
-        internal fun mergeProgress(prev: SyncProgress?, next: SyncProgress): SyncProgress {
-            if (prev != null &&
-                prev.message == next.message &&
-                prev.total == next.total &&
-                next.total > 0 &&
-                next.current < prev.current
-            ) return prev
-            return next
+class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val id = inputData.getString(KEY_ACCOUNT) ?: return Result.success()
+        val session = Graph.get().session(id) ?: return Result.success().also { cancel(applicationContext, id) }
+        if (session.sync.sync().isFailure) return Result.retry()
+        session.offlineImages.requestPrefetch().join(); return Result.success()
+    }
+
+    companion object {
+        private const val KEY_ACCOUNT = "account"; private const val LEGACY_NAME = "runnel-sync"
+        private fun name(accountId: String) = "runnel-sync-$accountId"
+        fun cancel(context: Context, accountId: String) = WorkManager.getInstance(context).cancelUniqueWork(name(accountId))
+        fun cancelLegacy(context: Context) = WorkManager.getInstance(context).cancelUniqueWork(LEGACY_NAME)
+
+        fun schedule(context: Context, accountId: String, intervalMinutes: Int) {
+            val wm = WorkManager.getInstance(context)
+            if (intervalMinutes <= 0) { wm.cancelUniqueWork(name(accountId)); return }
+            val req = PeriodicWorkRequestBuilder<SyncWorker>(intervalMinutes.toLong().coerceAtLeast(15), TimeUnit.MINUTES)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).setInputData(workDataOf(KEY_ACCOUNT to accountId)).build()
+            wm.enqueueUniquePeriodicWork(name(accountId), ExistingPeriodicWorkPolicy.UPDATE, req)
         }
     }
+}
+
+data class OpmlEntry(val title: String, val xmlUrl: String, val htmlUrl: String?, val folder: String?)
+
+object Opml {
+    fun parse(bytes: ByteArray): List<OpmlEntry> {
+        val doc = Jsoup.parse(ByteArrayInputStream(bytes), null, "", Parser.xmlParser())
+        val out = LinkedHashMap<String, OpmlEntry>()
+        fun walk(el: Element, folder: String?) {
+            for (child in el.children()) {
+                if (!child.tagName().equals("outline", ignoreCase = true)) { walk(child, folder); continue }
+                val name = child.attr("title").ifBlank { child.attr("text") }.trim()
+                val xmlUrl = child.attr("xmlUrl").ifBlank { child.attr("xmlurl") }.trim()
+                if (xmlUrl.startsWith("http://") || xmlUrl.startsWith("https://")) {
+                    out.getOrPut(xmlUrl) { OpmlEntry(name, xmlUrl, child.attr("htmlUrl").ifBlank { child.attr("htmlurl") }.trim().ifBlank { null }, folder) }
+                } else walk(child, name.ifBlank { folder })
+            }
+        }
+        walk(doc, null)
+        return out.values.toList()
+    }
+
+    fun build(title: String, folders: List<FolderEntity>, feeds: List<FeedEntity>): String = buildString {
+        append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head><title>").append(esc(title)).append("</title></head>\n  <body>\n")
+        val folderIds = folders.mapTo(HashSet()) { it.id }
+        for (f in folders.sortedBy { it.sortIndex }) {
+            val inside = feeds.filter { it.folderId == f.id }.ifEmpty { continue }
+            append("    <outline text=\"").append(esc(f.title)).append("\" title=\"").append(esc(f.title)).append("\">\n")
+            inside.forEach { append("      ").append(outline(it)).append('\n') }
+            append("    </outline>\n")
+        }
+        feeds.filter { it.folderId == null || it.folderId !in folderIds }.forEach { append("    ").append(outline(it)).append('\n') }
+        append("  </body>\n</opml>\n")
+    }
+
+    private fun outline(f: FeedEntity): String = buildString {
+        append("<outline type=\"rss\" text=\"").append(esc(f.title)).append("\" title=\"").append(esc(f.title)).append('"')
+        f.feedUrl?.let { append(" xmlUrl=\"").append(esc(it)).append('"') }
+        f.siteUrl?.let { append(" htmlUrl=\"").append(esc(it)).append('"') }
+        append("/>")
+    }
+
+    private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+class IconFinder(private val http: OkHttpClient) {
+    suspend fun fillMissing(db: RunnelDatabase) = withContext(Dispatchers.IO) {
+        val dao = db.feedDao()
+        val todo = dao.allFeeds().filter { it.iconUrl.isNullOrBlank() && it.localIcon == null }.ifEmpty { return@withContext }
+        val gate = Semaphore(4)
+        coroutineScope {
+            todo.map { feed ->
+                async { gate.withPermit { val site = feed.siteUrl ?: feed.feedUrl ?: return@withPermit; dao.setLocalIcon(feed.id, runCatching { find(site) }.getOrNull() ?: "") } }
+            }.awaitAll()
+        }
+    }
+
+    fun find(site: String): String? {
+        val origin = URI(site).let { "${it.scheme}://${it.host}${if (it.port > 0) ":${it.port}" else ""}" }
+        val html = http.newCall(Request.Builder().url(origin).header("Accept", "text/html").build()).execute().use { resp ->
+            if (!resp.isSuccessful) null else resp.body.source().let { src -> src.request(512 * 1024); src.buffer.clone().readUtf8() }
+        }
+        if (html != null) {
+            Jsoup.parse(html, origin).select("link[rel][href]").mapNotNull { el ->
+                val rel = el.attr("rel").lowercase()
+                val href = el.absUrl("href")
+                if (href.isBlank() || href.endsWith(".svg", true) || href.startsWith("data:")) return@mapNotNull null
+                val size = el.attr("sizes").substringBefore('x').toIntOrNull() ?: 0
+                when {
+                    rel.contains("apple-touch-icon") -> href to 1000 + maxOf(size, 180)
+                    rel.split(' ').contains("icon") -> href to size.coerceAtLeast(16)
+                    else -> null
+                }
+            }.maxByOrNull { it.second }?.let { return it.first }
+        }
+        return "$origin/favicon.ico"
+    }
+}
+
+private val LOCAL_SUFFIXES = arrayOf(".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".ts.net")
+
+fun isPublicCleartext(server: String): Boolean {
+    val s = server.trim()
+    if (!s.startsWith("http://", ignoreCase = true)) return false
+    val host = runCatching { URI(s).host }.getOrNull()?.lowercase()?.removeSurrounding("[", "]") ?: return false
+    return !isLocalHost(host)
+}
+
+internal fun isLocalHost(host: String): Boolean {
+    if (host == "localhost" || (!host.contains('.') && !host.contains(':')) || LOCAL_SUFFIXES.any { host.endsWith(it) }) return true
+    val parts = host.split('.')
+    if (parts.size == 4) {
+        val n = parts.map { it.toIntOrNull()?.takeIf { v -> v in 0..255 } ?: return false }
+        val (a, b) = n[0] to n[1]
+        return a == 10 || a == 127 || (a == 172 && b in 16..31) || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 100 && b in 64..127)
+    }
+    return host.contains(':') && (host == "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80"))
+}
+
+object DemoData {
+    private val folders = listOf("科技" to 0, "设计" to 1, "博客" to 2)
+    private val feeds = listOf(
+        Triple("极客周刊", "科技", "https://geekweekly.example.com"), Triple("Circuit Daily", "科技", "https://circuitdaily.example.com"),
+        Triple("Silicon Notes", "科技", "https://siliconnotes.example.com"), Triple("Byte Digest", "科技", "https://bytedigest.example.com"),
+        Triple("Quiet Mornings", "博客", "https://quietmornings.example.com"), Triple("码农手记", "博客", "https://codernotes.example.com"),
+        Triple("Margin Notes", "博客", "https://marginnotes.example.com"), Triple("Pixel Press", "设计", "https://pixelpress.example.com"),
+        Triple("Design Digest", "设计", "https://designdigest.example.com"), Triple("Layout Lab", "设计", "https://layoutlab.example.com"),
+        Triple("Pixel Garden", null, "https://pixelgarden.example.com"), Triple("Maple Notes", null, "https://maplenotes.example.com"),
+    )
+    private val zhWords = "星辰,发布,新版,系统,体验,设计,细节,动画,流畅,阅读,订阅,效率,工具,开源,隐私,性能,手机,屏幕,相机,续航,开发者,大会,人工智能,模型,推理,浏览器,排版,字体,颜色,交互,手势,列表,滚动,缓存,同步,服务器,评测".split(',')
+    private val enWords = "Nova,announces,new,design,system,review,the,future,of,reading,web,fast,smooth,app,interface,privacy,open,source,developer,tools,model,typography,motion,gesture,list,performance,battery,camera,display,update".split(',')
+
+    suspend fun populate(db: RunnelDatabase, count: Int = 200) {
+        val rnd = Random(42)
+        val feedEntities = feeds.mapIndexed { i, (t, f, site) -> FeedEntity("feed/demo-$i", t, f?.let { "user/-/label/$it" }, site, "$site/feed", null, i) }
+        val now = System.currentTimeMillis()
+        val pairs = (0 until count).map { n -> article(rnd, n + 1L, feedEntities, now - n * 7L * 60_000L - rnd.nextLong(0, 300_000), now) }
+        db.inTransaction {
+            db.feedDao().upsertFolders(folders.map { (t, i) -> FolderEntity("user/-/label/$t", t, i) })
+            db.feedDao().upsertFeeds(feedEntities)
+            pairs.map { it.first }.chunked(500).forEach { db.articleDao().insertArticles(it) }
+            pairs.map { it.second }.chunked(200).forEach { db.articleDao().insertContents(it) }
+        }
+    }
+
+    suspend fun addFresh(db: RunnelDatabase, n: Int): Int {
+        val rnd = Random(System.nanoTime())
+        val feedEntities = db.feedDao().allFeeds().ifEmpty { return 0 }
+        val now = System.currentTimeMillis()
+        val pairs = (0 until n).map { article(rnd, now * 10 + it, feedEntities, now - it * 1000L, now) }
+        db.inTransaction { db.articleDao().insertArticles(pairs.map { it.first }); db.articleDao().insertContents(pairs.map { it.second }) }
+        return n
+    }
+
+    private fun article(rnd: Random, id: Long, feeds: List<FeedEntity>, publishedAt: Long, now: Long): Pair<ArticleEntity, ArticleContentEntity> {
+        val feed = feeds[rnd.nextInt(feeds.size)]
+        val zh = rnd.nextBoolean()
+        val title = if (zh) sentence(rnd, zhWords, 6, 14, "") else sentence(rnd, enWords, 5, 12, " ").replaceFirstChar { it.uppercase() }
+        val hasImage = rnd.nextInt(3) != 0
+        val text = StringBuilder()
+        val html = buildString {
+            if (hasImage) append("<figure><img src=\"https://picsum.photos/seed/$id/1200/800\" width=\"1200\" height=\"800\"><figcaption>图片说明 $id</figcaption></figure>")
+            repeat(rnd.nextInt(4, 12)) { p ->
+                val para = if (zh) sentence(rnd, zhWords, 40, 120, "") + "。" else sentence(rnd, enWords, 30, 90, " ") + "."
+                append("<p>").append(para).append("</p>"); text.append(para).append(' ')
+                if (p == 2) append("<blockquote><p>${sentence(rnd, zhWords, 12, 24, "")}。</p></blockquote>")
+            }
+        }
+        val read = publishedAt < now - 3 * 24 * 3600_000L && rnd.nextInt(5) != 0
+        return ArticleEntity(
+            id = id, feedId = feed.id, title = title, author = if (rnd.nextBoolean()) "作者 ${rnd.nextInt(1, 30)}" else null,
+            url = "${feed.siteUrl}/p/$id", publishedAt = publishedAt, summary = text.take(200).trim().toString(),
+            thumbUrl = if (hasImage) "https://picsum.photos/seed/$id/240/240" else null, readingMinutes = (text.length / 500).coerceAtLeast(1),
+            isRead = read, isStarred = rnd.nextInt(25) == 0, fetchedAt = now,
+        ) to ArticleContentEntity(id, html, null)
+    }
+
+    private fun sentence(rnd: Random, words: List<String>, min: Int, max: Int, sep: String): String =
+        (0 until rnd.nextInt(min, max)).joinToString(sep) { words[rnd.nextInt(words.size)] }
+}
+
+class DemoBackend(private val db: RunnelDatabase) : AccountBackend {
+    override val canManageFeeds get() = false
+    override val findsIcons get() = false
+    override suspend fun sync(progress: (SyncProgress) -> Unit): Int = DemoData.addFresh(db, 3)
+    override suspend fun addFeed(input: String, folder: FolderRef?) = throw FeedException("演示数据不能添加订阅")
+    override suspend fun editFeed(feed: FeedEntity, title: String, folder: FolderRef?) = throw FeedException("演示数据不能修改订阅")
+    override suspend fun unsubscribe(feed: FeedEntity) = throw FeedException("演示数据不能取消订阅")
 }
