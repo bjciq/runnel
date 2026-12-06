@@ -273,34 +273,35 @@ sealed interface ArticleSource {
 }
 
 class FlagStore {
-    private var version by mutableIntStateOf(0)
+    private var readVer by mutableIntStateOf(0)
+    private var starVer by mutableIntStateOf(0)
     private var bits = MutableLongIntMap()
     private var hasUnreadOverride = false
 
-    inner class FlagView(private val knownBit: Int, private val valueBit: Int) {
+    inner class FlagView(private val knownBit: Int, private val valueBit: Int, private val isStar: Boolean) {
         operator fun get(id: Long): Boolean? {
-            if (version == 0) return null
+            if ((if (isStar) starVer else readVer) == 0) return null
             val b = bits.getOrDefault(id, 0)
             return if ((b and knownBit) != 0) (b and valueBit) != 0 else null
         }
         fun isEmpty(): Boolean {
-            if (version == 0) return true
+            if ((if (isStar) starVer else readVer) == 0) return true
             var empty = true; bits.forEachValue { if ((it and knownBit) != 0) empty = false }; return empty
         }
     }
 
-    val read = FlagView(1, 2); val starred = FlagView(4, 8)
+    val read = FlagView(1, 2, false); val starred = FlagView(4, 8, true)
 
     fun countUnread(items: List<ArticleListItem>): Int {
         val m = bits; var n = 0
-        if (version == 0 || m.isEmpty()) { for (i in items.indices) if (!items[i].isRead) n++; return n }
+        if (readVer == 0 || m.isEmpty()) { for (i in items.indices) if (!items[i].isRead) n++; return n }
         if (!hasUnreadOverride) { for (i in items.indices) { val it = items[i]; if (!it.isRead && (m.getOrDefault(it.id, 0) and 3) != 3) n++ }; return n }
         for (i in items.indices) { val it = items[i]; val b = m.getOrDefault(it.id, 0); if (!(if ((b and 1) != 0) (b and 2) != 0 else it.isRead)) n++ }
         return n
     }
 
     fun unreadIds(items: List<ArticleListItem>): List<Long> {
-        val m = bits; val empty = version == 0 || m.isEmpty(); val out = ArrayList<Long>()
+        val m = bits; val empty = readVer == 0 || m.isEmpty(); val out = ArrayList<Long>()
         for (i in items.indices) {
             val it = items[i]
             val isRead = if (empty) it.isRead else if (!hasUnreadOverride && it.isRead) true else m.getOrDefault(it.id, 0).let { b -> if ((b and 1) != 0) (b and 2) != 0 else it.isRead }
@@ -309,11 +310,11 @@ class FlagStore {
         return out
     }
 
-    fun setRead(ids: Collection<Long>, value: Boolean) { if (!value && ids.isNotEmpty()) hasUnreadOverride = true; setBits(ids, 1, if (value) 2 else 0) }
-    fun setStarred(ids: Collection<Long>, value: Boolean) = setBits(ids, 4, if (value) 8 else 0)
+    fun setRead(ids: Collection<Long>, value: Boolean) { if (!value && ids.isNotEmpty()) hasUnreadOverride = true; if (setBits(ids, 1, if (value) 2 else 0)) readVer++ }
+    fun setStarred(ids: Collection<Long>, value: Boolean) { if (setBits(ids, 4, if (value) 8 else 0)) starVer++ }
 
-    private fun setBits(ids: Collection<Long>, knownBit: Int, valueBits: Int) {
-        if (ids.isEmpty()) return
+    private fun setBits(ids: Collection<Long>, knownBit: Int, valueBits: Int): Boolean {
+        if (ids.isEmpty()) return false
         val mark = knownBit or valueBits
         if (bits.isEmpty()) {
             val m = MutableLongIntMap(ids.size)
@@ -324,10 +325,10 @@ class FlagStore {
             if (ids is List<Long> && ids is RandomAccess) { for (i in ids.indices) { val id = ids[i]; m[id] = (m.getOrDefault(id, 0) and clearMask) or mark } }
             else { for (id in ids) m[id] = (m.getOrDefault(id, 0) and clearMask) or mark }
         }
-        version++
+        return true
     }
 
-    fun clear() { if (!bits.isEmpty()) { bits.clear(); hasUnreadOverride = false; version++ } }
+    fun clear() { if (!bits.isEmpty()) { bits.clear(); hasUnreadOverride = false; readVer++; starVer++ } }
 }
 
 @Immutable data class SourceSequence(val filter: FilterMode, val sortSubs: SortSubs, val ids: List<String>)
@@ -387,59 +388,40 @@ object FeedOrdering {
 class ArticleRepository(
     private val db: RunnelDatabase, private val prefs: Prefs, private val accountPrefs: AccountPrefs,
     val flags: FlagStore, private val sync: SyncEngine, private val fullText: FullTextFetcher,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     private val feedDao = db.rawFeedDao(); private val articleDao = db.rawArticleDao()
     val folders = feedDao.observeFolders(); val feeds = feedDao.observeFeeds()
-    @Volatile private var snapshot: RepoSnapshot? = null
 
-    private class RepoSnapshot(
-        val folders: List<FolderEntity>, val feeds: List<FeedEntity>, val folderFeeds: Map<String, Set<String>>,
-        val unread: List<ArticleListItem>, val unreadByFeed: Map<String, List<ArticleListItem>>, val starred: List<ArticleListItem>,
-        val allCounts: Map<String, Int>, val unreadCounts: Map<String, Int>, val starredCounts: Map<String, Int>,
-    )
-
-    init { db.onMutated = { snapshot = null } }
+    private data class ListKey(val source: ArticleSource, val filter: FilterMode, val limit: Int)
+    private class MetaCounts(val folders: List<FolderEntity>, val feeds: List<FeedEntity>, val all: Map<String, Int>, val unread: Map<String, Int>, val starred: Map<String, Int>)
+    private val cacheLock = Any()
+    private val listCache = object : LinkedHashMap<ListKey, List<ArticleListItem>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ListKey, List<ArticleListItem>>) = size > 64
+    }
+    private val readerCache = object : LinkedHashMap<Long, ReaderArticle>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ReaderArticle>) = size > 32
+    }
+    @Volatile private var metaCounts: MetaCounts? = null
+    init { db.onMutated = { synchronized(cacheLock) { listCache.clear(); readerCache.clear(); metaCounts = null } } }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun counts(filter: Flow<FilterMode>): Flow<Map<String, Int>> = filter.flatMapLatest { mode ->
         if (mode == FilterMode.STARRED) articleDao.observeStarredCounts() else articleDao.observeUnreadCounts()
     }.map { list -> list.associate { it.feedId to it.cnt } }
 
-    private suspend fun ensureSnapshot(): RepoSnapshot {
-        snapshot?.let { return it }
-        val allFolders = feedDao.allFolders(); val allFeeds = feedDao.allFeeds()
-        val folderFeeds = HashMap<String, MutableSet<String>>(); for (f in allFeeds) f.folderId?.let { folderFeeds.getOrPut(it) { HashSet() }.add(f.id) }
-        val allCounts = articleDao.allCounts().associate { it.feedId to it.cnt }
-        val unread = articleDao.listItems(SimpleSQLiteQuery("$LIST_SELECT WHERE a.isRead = 0 ORDER BY a.publishedAt DESC, a.id DESC LIMIT 5000"))
-        val unreadByFeed = HashMap<String, ArrayList<ArticleListItem>>(); for (item in unread) unreadByFeed.getOrPut(item.feedId) { ArrayList() }.add(item)
-        val unreadCounts = if (unread.size < 5_000) unreadByFeed.mapValues { it.value.size } else articleDao.unreadCounts().associate { it.feedId to it.cnt }
-        val starred = articleDao.listItems(SimpleSQLiteQuery("$LIST_SELECT WHERE a.isStarred = 1 ORDER BY a.publishedAt DESC, a.id DESC LIMIT 5000"))
-        val starredCounts = if (starred.size < 5_000) starred.groupingBy { it.feedId }.eachCount() else articleDao.starredCounts().associate { it.feedId to it.cnt }
-        return RepoSnapshot(allFolders, allFeeds, folderFeeds, unread, unreadByFeed, starred, allCounts, unreadCounts, starredCounts).also { snapshot = it }
-    }
+    fun peekList(source: ArticleSource, filter: FilterMode, limit: Int = 5_000): List<ArticleListItem>? = synchronized(cacheLock) { listCache[ListKey(source, filter, limit)] }
+    fun prewarmList(source: ArticleSource, filter: FilterMode) { if (peekList(source, filter) == null) scope.launch(Dispatchers.IO) { runCatching { loadList(source, filter) } } }
 
     suspend fun loadList(source: ArticleSource, filter: FilterMode, limit: Int = 5_000): List<ArticleListItem> {
-        if (filter != FilterMode.ALL) snapshot?.let { cachedSlice(it, source, filter, limit) }?.let { return it }
+        peekList(source, filter, limit)?.let { return it }
         return withContext(Dispatchers.IO) {
-            if (filter != FilterMode.ALL) cachedSlice(ensureSnapshot(), source, filter, limit)?.let { return@withContext it }
+            peekList(source, filter, limit)?.let { return@withContext it }
             val (where, args) = where(source, filter)
-            articleDao.listItems(SimpleSQLiteQuery("$LIST_SELECT WHERE $where ORDER BY a.publishedAt DESC, a.id DESC LIMIT $limit", args.toTypedArray()))
+            val rows = articleDao.listItems(SimpleSQLiteQuery("$LIST_SELECT WHERE $where ORDER BY a.publishedAt DESC, a.id DESC LIMIT $limit", args.toTypedArray()))
+            if (rows.size < limit) synchronized(cacheLock) { listCache[ListKey(source, filter, limit)] = rows }
+            rows
         }
-    }
-
-    private fun cachedSlice(s: RepoSnapshot, source: ArticleSource, filter: FilterMode, limit: Int): List<ArticleListItem>? {
-        val base = when (filter) {
-            FilterMode.UNREAD -> if (s.unread.size >= 5_000) return null else when (source) {
-                ArticleSource.All -> s.unread; is ArticleSource.Feed -> s.unreadByFeed[source.id].orEmpty()
-                is ArticleSource.Folder -> s.folderFeeds[source.id].orEmpty().let { fids -> if (fids.isEmpty()) emptyList() else s.unread.filter { it.feedId in fids } }
-            }
-            FilterMode.STARRED -> if (s.starred.size >= 5_000) return null else when (source) {
-                ArticleSource.All -> s.starred; is ArticleSource.Feed -> s.starred.filter { it.feedId == source.id }
-                is ArticleSource.Folder -> s.folderFeeds[source.id].orEmpty().let { fids -> s.starred.filter { it.feedId in fids } }
-            }
-            FilterMode.ALL -> return null
-        }
-        return if (base.size <= limit) base else base.subList(0, limit)
     }
 
     suspend fun loadOrdered(source: ArticleSource, filter: FilterMode): List<ArticleListItem> {
@@ -448,11 +430,16 @@ class ArticleRepository(
         return if (acct.effectiveGroupBy(source, global) == GroupBy.FEED) sorted.groupBy { it.feedId }.values.flatten() else sorted
     }
 
+    private suspend fun ensureMeta(): MetaCounts = metaCounts ?: withContext(Dispatchers.IO) {
+        metaCounts ?: MetaCounts(feedDao.allFolders(), feedDao.allFeeds(), articleDao.allCounts().associate { it.feedId to it.cnt }, articleDao.unreadCounts().associate { it.feedId to it.cnt }, articleDao.starredCounts().associate { it.feedId to it.cnt })
+            .also { synchronized(cacheLock) { metaCounts = it } }
+    }
+
     suspend fun nextSource(current: ArticleSource, filter: FilterMode, sequence: SourceSequence? = null): ArticleSource? {
         if (current is ArticleSource.All) return null
-        val s = snapshot ?: withContext(Dispatchers.IO) { ensureSnapshot() }
-        val hasCounts = when (filter) { FilterMode.UNREAD -> s.unreadCounts; FilterMode.STARRED -> s.starredCounts; FilterMode.ALL -> s.allCounts }
-        return FeedOrdering.nextSource(current, filter, s.folders, s.feeds, hasCounts, if (filter == FilterMode.ALL) s.unreadCounts else hasCounts, accountPrefs.settings.value.sortSubs, sequence)
+        val s = ensureMeta()
+        val hasCounts = when (filter) { FilterMode.UNREAD -> s.unread; FilterMode.STARRED -> s.starred; FilterMode.ALL -> s.all }
+        return FeedOrdering.nextSource(current, filter, s.folders, s.feeds, hasCounts, if (filter == FilterMode.ALL) s.unread else hasCounts, accountPrefs.settings.value.sortSubs, sequence)
     }
 
     suspend fun search(query: String, limit: Int = 300): List<ArticleListItem> = withContext(Dispatchers.IO) {
@@ -461,7 +448,9 @@ class ArticleRepository(
         articleDao.listItems(SimpleSQLiteQuery("$LIST_SELECT WHERE a.title LIKE ? ESCAPE '\\' OR a.summary LIKE ? ESCAPE '\\' ORDER BY a.publishedAt DESC LIMIT $limit", arrayOf(p, p)))
     }
 
-    suspend fun reader(id: Long): ReaderArticle? = withContext(Dispatchers.IO) { articleDao.readerArticle(id) }
+    fun peekReader(id: Long): ReaderArticle? = synchronized(cacheLock) { readerCache[id] }
+    fun prewarmReader(id: Long) { if (peekReader(id) == null) scope.launch(Dispatchers.IO) { runCatching { reader(id) } } }
+    suspend fun reader(id: Long): ReaderArticle? = peekReader(id) ?: withContext(Dispatchers.IO) { articleDao.readerArticle(id)?.also { synchronized(cacheLock) { readerCache[id] = it } } }
     fun observeFlags(id: Long) = articleDao.observeFlags(id)
 
     suspend fun setRead(ids: List<Long>, read: Boolean) {
@@ -471,7 +460,7 @@ class ArticleRepository(
 
     suspend fun markReadIfUnread(id: Long) {
         flags.read[id]?.let { if (it) return }
-        val read = withContext(Dispatchers.IO) { articleDao.isRead(id) } ?: return
+        val read = peekReader(id)?.isRead ?: withContext(Dispatchers.IO) { articleDao.isRead(id) } ?: return
         if (read && flags.read[id] == null) return
         setRead(listOf(id), true)
     }
@@ -481,7 +470,7 @@ class ArticleRepository(
     }
 
     suspend fun markAllRead(source: ArticleSource, before: Long): Int {
-        val ids = snapshot?.takeIf { it.unread.size < 5_000 }?.let { cachedSlice(it, source, FilterMode.UNREAD, 5_000) }?.mapNotNull { if (it.publishedAt <= before) it.id else null }
+        val ids = peekList(source, FilterMode.UNREAD)?.mapNotNull { if (it.publishedAt <= before) it.id else null }
             ?: withContext(Dispatchers.IO) { val (where, args) = where(source, FilterMode.UNREAD); articleDao.ids(SimpleSQLiteQuery("SELECT a.id FROM articles a WHERE $where AND a.publishedAt <= ?", (args + before).toTypedArray())) }
         if (ids.isEmpty()) return 0
         flags.setRead(ids, true)
@@ -492,10 +481,13 @@ class ArticleRepository(
     }
 
     suspend fun fetchFullText(article: ReaderArticle): String =
-        fullText.fetch(article.url ?: error("文章没有原文链接")).also { html -> withContext(Dispatchers.IO) { articleDao.setFullHtml(article.id, html) } }
+        fullText.fetch(article.url ?: error("文章没有原文链接")).also { html ->
+            synchronized(cacheLock) { readerCache[article.id] = (readerCache[article.id] ?: article).copy(fullHtml = html) }
+            withContext(Dispatchers.IO) { articleDao.setFullHtml(article.id, html) }
+        }
 
     private suspend fun persistFlags(ids: List<Long>, column: String, bit: Int, action: Int, pkRange: Pair<Long, Long>? = null) {
-        snapshot = null
+        applyFlagCacheUpdate(ids, column, bit == 1)
         val remote = sync.queuesActions
         val range = pkRange ?: contiguousRange(ids)
         withContext(Dispatchers.IO) {
@@ -517,9 +509,34 @@ class ArticleRepository(
                         }
                     }
                 }
-            }.also { db.onMutated() }
+            }
         }
         if (remote) sync.scheduleFlush()
+    }
+
+    private fun applyFlagCacheUpdate(ids: List<Long>, column: String, flag: Boolean) = synchronized(cacheLock) {
+        metaCounts = null
+        val set = if (ids.size == 1) null else ids.toHashSet()
+        val one = if (ids.size == 1) ids[0] else -1L
+        fun has(id: Long) = if (set != null) id in set else id == one
+        val it = listCache.entries.iterator()
+        if (column == "isRead") {
+            for (id in ids) readerCache[id]?.let { readerCache[id] = it.copy(isRead = flag) }
+            while (it.hasNext()) {
+                val e = it.next()
+                when (e.key.filter) {
+                    FilterMode.UNREAD -> if (!flag) it.remove() else if (e.value.any { a -> has(a.id) }) e.setValue(e.value.filter { a -> !has(a.id) })
+                    else -> if (e.value.any { a -> has(a.id) && a.isRead != flag }) e.setValue(e.value.map { a -> if (has(a.id)) a.copy(isRead = flag) else a })
+                }
+            }
+        } else {
+            for (id in ids) readerCache[id]?.let { readerCache[id] = it.copy(isStarred = flag) }
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.key.filter == FilterMode.STARRED) it.remove()
+                else if (e.value.any { a -> has(a.id) && a.isStarred != flag }) e.setValue(e.value.map { a -> if (has(a.id)) a.copy(isStarred = flag) else a })
+            }
+        }
     }
 
     private fun contiguousRange(ids: List<Long>): Pair<Long, Long>? {

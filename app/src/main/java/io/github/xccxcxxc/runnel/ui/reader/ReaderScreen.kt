@@ -60,10 +60,12 @@ internal class ReaderArticleCache(private val scope: CoroutineScope, private val
     private val pending = HashMap<Long, Deferred<ReaderArticle?>>()
     init { require(capacity > 0) }
     fun cachedIds(): Set<Long> = cached.keys.toSet()
+    fun peek(id: Long): ReaderArticle? = cached[id]
+    fun put(a: ReaderArticle) { cached[a.id] = a; if (cached.size > capacity) cached.remove(cached.keys.first()) }
 
     suspend fun load(id: Long): ReaderArticle? = cached[id] ?: pending.getOrPut(id) {
         scope.async(start = CoroutineStart.LAZY) {
-            try { read(id)?.also { a -> cached[id] = a; if (cached.size > capacity) cached.remove(cached.keys.first()) } } finally { pending.remove(id) }
+            try { read(id)?.also(::put) } finally { pending.remove(id) }
         }
     }.await()
 }
@@ -107,12 +109,14 @@ class ReaderState(private val graph: AppGraph, private val account: AccountSessi
     private fun shouldAutoFullText(a: ReaderArticle): Boolean =
         account.prefs.settings.value.autoReaderView(a.feedId) || PageVideo.shouldFetch(a.url, a.html)
 
-    suspend fun load(id: Long): ReaderArticle? {
-        val a = cache.load(id) ?: return null
-        a.fullHtml?.let { if (id !in fullText) fullText[id] = it }
-        if (a.fullHtml != null && id !in autoTried && shouldAutoFullText(a)) { autoTried += id; if (showFull[id] != true) showFull[id] = true }
-        return a
+    private fun prepare(a: ReaderArticle) {
+        a.fullHtml?.let { if (a.id !in fullText) fullText[a.id] = it }
+        if (a.fullHtml != null && a.id !in autoTried && shouldAutoFullText(a)) { autoTried += a.id; if (showFull[a.id] != true) showFull[a.id] = true }
     }
+
+    fun peek(id: Long): ReaderArticle? = (cache.peek(id) ?: account.repo.peekReader(id)?.also(cache::put))?.also(::prepare)
+
+    suspend fun load(id: Long): ReaderArticle? = cache.load(id)?.also(::prepare)
 
     suspend fun autoFullText(id: Long) {
         if (id in autoTried) return
@@ -145,7 +149,7 @@ fun ReaderScreen(session: ReaderSession, onBack: () -> Unit) {
     val graph = Graph.get(); val account = LocalAccount.current; val entry = LocalNavEntry.current
     val state = entry.retain("reader") { ReaderState(graph, account, entry.scope) }
     val settings by graph.prefs.settings.collectAsStateWithLifecycle()
-    val colors = Runnel.colors; val scope = rememberCoroutineScope(); val view = LocalView.current
+    val colors = Runnel.colors; val scope = rememberCoroutineScope(); val view = LocalView.current; val navigator = LocalNavigator.current
     val pagerState = remember(session) { PagerState(currentPage = session.currentIndex) { session.ids.size } }
     val pullThreshold = with(LocalDensity.current) { 220.dp.toPx() }
 
@@ -155,9 +159,16 @@ fun ReaderScreen(session: ReaderSession, onBack: () -> Unit) {
             session.currentIndex = page
             val id = session.ids.getOrNull(page) ?: -1L
             state.currentId = id
+            val waitTransition = firstSettled && navigator != null
             if (firstSettled) { firstSettled = false; PerfMonitor.recordReaderOpened(id) }
             state.barsVisible = true
-            if (account.prefs.settings.value.markReadOnOpen && id != -1L) account.repo.markReadIfUnread(id)
+            if (id != -1L && account.prefs.settings.value.markReadOnOpen) {
+                val prior = account.repo.flags.read[id]
+                account.scope.launch {
+                    if (waitTransition) withTimeoutOrNull(380L) { snapshotFlow { !navigator.transitioning }.first { it } }
+                    if (account.repo.flags.read[id] == prior) account.repo.markReadIfUnread(id)
+                }
+            }
             if (id != -1L) state.autoFullText(id)
         }
     }
@@ -186,12 +197,13 @@ fun ReaderScreen(session: ReaderSession, onBack: () -> Unit) {
                     modifier = Modifier.fillMaxSize().then(if (settings.pullToSwitch) Modifier.pullToSwitch(pagerState, state, session, view, pullThreshold, scope, ::goTo, { nextSource != null }, ::advance) else Modifier).testTag("reader_pager"),
                 ) { page ->
                     Box(Modifier.fillMaxSize().graphicsLayer { translationY = if (page == pagerState.currentPage) state.pull.floatValue else 0f }) {
-                        ArticlePage(session.ids[page], page == pagerState.currentPage, state, settings, topPad, bottomPad)
+                        ArticlePage(session.ids[page], page == pagerState.currentPage, if (page > pagerState.currentPage) 220L else 450L, state, settings, topPad, bottomPad)
                     }
                 }
             }
             val current = pagerState.currentPage.coerceIn(0, session.ids.lastIndex); val currentId = session.ids[current]
-            val article by produceState<ReaderArticle?>(null, currentId) { value = state.load(currentId) }
+            var article by remember(currentId) { mutableStateOf(state.peek(currentId)) }
+            LaunchedEffect(currentId) { if (article == null) article = state.load(currentId) }
             @Composable fun neighborTitle(offset: Int) = produceState<String?>(null, current) {
                 val id = session.ids.getOrNull(current + offset) ?: run { value = null; return@produceState }
                 snapshotFlow { state.canPrefetch }.first { it }; value = state.load(id)?.title
@@ -226,18 +238,15 @@ private fun PullHint(icon: ImageVector, label: String, title: String?, progress:
 }
 
 @Composable
-private fun ArticlePage(id: Long, isCurrent: Boolean, state: ReaderState, settings: Settings, topPad: Int, bottomPad: Int) {
+private fun ArticlePage(id: Long, isCurrent: Boolean, prefetchDelayMs: Long, state: ReaderState, settings: Settings, topPad: Int, bottomPad: Int) {
     val colors = Runnel.colors; val entry = LocalNavEntry.current
     var canLoad by remember { mutableStateOf(isCurrent) }
-    LaunchedEffect(isCurrent) { if (isCurrent) canLoad = true else if (!canLoad) { snapshotFlow { state.canPrefetch }.first { it }; delay(400); canLoad = true } }
-    val article by produceState<ReaderArticle?>(null, id, canLoad) { if (canLoad) value = state.load(id) }
+    LaunchedEffect(isCurrent) { if (isCurrent) canLoad = true else if (!canLoad) { snapshotFlow { state.canPrefetch }.first { it }; delay(prefetchDelayMs); canLoad = true } }
+    var article by remember(id) { mutableStateOf(if (isCurrent) state.peek(id) else null) }
+    LaunchedEffect(id, canLoad) { if (canLoad && article == null) article = state.load(id) }
     val body = (if (state.showFull[id] == true) state.fullText[id] else null) ?: article?.html.orEmpty()
-    val html = produceState<String?>(null, article, body, settings, colors) {
-        val loaded = article ?: return@produceState
-        value = withContext(Dispatchers.Default) { ReaderHtml.build(loaded, body, settings, colors, topPad, bottomPad) }
-    }.value
+    val html = remember(article, body, settings, colors) { article?.let { ReaderHtml.build(it, body, settings, colors, topPad, bottomPad) } }
     LaunchedEffect(topPad, bottomPad) { state.webViews[id]?.evaluateJavascript(ReaderHtml.paddingScript(topPad, bottomPad), null) }
-
     val bg = colors.background.toArgb(); val context = LocalContext.current; val memKey = "${state.accountId}:$id"
     val parked = remember(id) { if (isCurrent) WebViewPool.takeParked(memKey, context) else null }
     val restore = remember(id) { ScrollRestore(if (parked != null) 0 else ReaderScrollMemory[memKey]).also { it.parked = parked != null } }
@@ -245,7 +254,6 @@ private fun ArticlePage(id: Long, isCurrent: Boolean, state: ReaderState, settin
     val current by rememberUpdatedState(isCurrent)
     if (isCurrent && parked != null) SideEffect { entry.markContentReady() }
     LaunchedEffect(id, html) { if (html != null && !documentPainted) { delay(800); documentPainted = true } }
-
     LaunchedEffect(html) {
         if (html == null || restore.target <= 0) return@LaunchedEffect
         val target = restore.target; restore.target = 0
@@ -263,15 +271,12 @@ private fun ArticlePage(id: Long, isCurrent: Boolean, state: ReaderState, settin
             }
         } finally { restore.settled = true; restore.revealed = true }
     }
-
-    val scope = rememberCoroutineScope()
-    var pressedImage by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope(); var pressedImage by remember { mutableStateOf<String?>(null) }
     Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = { ctx ->
                 (parked ?: WebViewPool.obtain(ctx)).also {
-                    WebViewPool.setArticleBackground(it, bg)
-                    state.webViews[id] = it
+                    WebViewPool.setArticleBackground(it, bg); state.webViews[id] = it
                     it.setOnScrollChangeListener { _, _, y, _, oldY -> state.onWebScroll(id, y, oldY) }
                     it.setOnLongClickListener { v ->
                         val hit = (v as WebView).hitTestResult; val src = hit.extra
@@ -294,11 +299,9 @@ private fun ArticlePage(id: Long, isCurrent: Boolean, state: ReaderState, settin
                     if (view.scrollY > 0) { restore.target = view.scrollY; restore.settled = false; restore.revealed = false }
                 }
                 if (html != null) {
-                    WebViewPool.loadArticle(
-                        view = view, html = html, baseUrl = article?.url?.takeIf { it.isNotBlank() } ?: "https://runnel.invalid/",
+                    WebViewPool.loadArticle(view, html, article?.url?.takeIf { it.isNotBlank() } ?: "https://runnel.invalid/",
                         onCommitted = { if (current) entry.markContentReady() },
-                        onPainted = { documentPainted = true; if (current) { entry.markContentReady(); state.onCurrentPagePainted() } },
-                    )
+                        onPainted = { documentPainted = true; if (current) { entry.markContentReady(); state.onCurrentPagePainted() } })
                     restore.parked = false
                 }
             },
@@ -321,10 +324,10 @@ private fun ArticlePage(id: Long, isCurrent: Boolean, state: ReaderState, settin
 
 @Composable
 private fun ReaderToolbar(article: ReaderArticle?, state: ReaderState, canNext: Boolean, onNext: () -> Unit, modifier: Modifier = Modifier) {
-    val repo = LocalAccount.current.repo; val colors = Runnel.colors; val context = LocalContext.current; val scope = rememberCoroutineScope()
+    val account = LocalAccount.current; val repo = account.repo; val colors = Runnel.colors; val context = LocalContext.current; val scope = rememberCoroutineScope()
     val id = article?.id
     val dbFlags by remember(id) { if (id != null) repo.observeFlags(id) else flowOf(null) }.collectAsState(null)
-    val read = id?.let { repo.flags.read[it] } ?: dbFlags?.isRead ?: true
+    val read = id?.let { repo.flags.read[it] } ?: if (account.prefs.settings.value.markReadOnOpen) true else (dbFlags?.isRead ?: true)
     val starred = id?.let { repo.flags.starred[it] } ?: dbFlags?.isStarred ?: false
 
     BottomToolbar(modifier) {
@@ -445,7 +448,7 @@ internal class ArticleContentLoader(private val onBeforeLoad: (WebView) -> Unit 
 }
 
 object WebViewPool {
-    private const val MAX_POOLED = 3
+    private const val MAX_POOLED = 4
     private const val MAX_PARKED = 2
     const val FULLSCREEN_TAG = "reader_fullscreen_video"
     private const val BLANK_HTML = "<!doctype html><html><head><style>html,body{margin:0;background:transparent}</style></head><body></body></html>"
@@ -453,12 +456,16 @@ object WebViewPool {
 
     private val pool = kotlin.collections.ArrayDeque<WebView>()
     private val parked = LinkedHashMap<String, WebView>()
+    private var idleQueued = false
     private val contentLoader = ArticleContentLoader { view -> (view as? ReaderWebView)?.let { it.paintedHtml = null; it.committedHtml = null } }
 
     private data class ReadyRequest(val html: String, val onCommitted: (() -> Unit)?, val onPainted: (() -> Unit)?)
     private class ReaderWebView(context: Context) : WebView(context) {
         var paintedHtml: String? = null; var committedHtml: String? = null; var readyRequest: ReadyRequest? = null; var articleBackground: Int? = null
     }
+
+    internal fun isCommitted(view: WebView): Boolean = (view as? ReaderWebView)?.let { it.committedHtml != null && it.committedHtml == view.tag } == true
+    internal fun isPainted(view: WebView): Boolean = (view as? ReaderWebView)?.let { it.paintedHtml != null && it.paintedHtml == view.tag } == true
 
     fun setArticleBackground(view: WebView, color: Int) {
         val r = view as? ReaderWebView; if (r != null && r.articleBackground == color) return
@@ -474,11 +481,19 @@ object WebViewPool {
     }
 
     fun prewarm(context: Context, count: Int = MAX_POOLED) {
+        if (idleQueued || pool.size >= count) return
         val app = context.applicationContext
-        Looper.myQueue().addIdleHandler { if (pool.size < count) pool.addLast(create(app).apply { loadDataWithBaseURL("about:blank", BLANK_HTML, "text/html", "utf-8", null) }); pool.size < count }
+        idleQueued = true
+        Looper.myQueue().addIdleHandler {
+            if (pool.size < count) pool.addLast(create(app).apply { loadDataWithBaseURL("about:blank", BLANK_HTML, "text/html", "utf-8", null) })
+            (pool.size < count).also { if (!it) idleQueued = false }
+        }
     }
 
-    fun obtain(context: Context): WebView = (pool.removeFirstOrNull() ?: create(context.applicationContext)).also { (it.context as MutableContextWrapper).baseContext = context; it.onResume() }
+    fun obtain(context: Context): WebView = (pool.removeFirstOrNull() ?: create(context.applicationContext)).also {
+        (it.context as MutableContextWrapper).baseContext = context; it.onResume()
+        if (pool.size < 3) prewarm(context, 3)
+    }
     fun takeParked(id: String, context: Context): WebView? = parked.remove(id)?.also { (it.context as MutableContextWrapper).baseContext = context; it.onResume() }
 
     fun park(id: String, view: WebView) {

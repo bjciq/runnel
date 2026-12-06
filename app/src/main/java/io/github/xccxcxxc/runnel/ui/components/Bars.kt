@@ -82,8 +82,7 @@ fun BottomToolbar(modifier: Modifier = Modifier, content: @Composable RowScope.(
 
 @Composable
 fun BarButton(icon: ImageVector, contentDescription: String?, modifier: Modifier = Modifier, tint: Color = Runnel.colors.icon, enabled: Boolean = true, iconSize: Dp = 24.dp, onClick: () -> Unit) {
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
+    val source = remember { MutableInteractionSource() }; val pressed by source.collectIsPressedAsState()
     Box(modifier.size(44.dp).clickable(source, indication = null, enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
         Icon(icon, contentDescription = contentDescription, tint = tint.copy(alpha = if (!enabled) 0.3f else if (pressed) 0.35f else 1f), modifier = Modifier.size(iconSize))
     }
@@ -91,22 +90,24 @@ fun BarButton(icon: ImageVector, contentDescription: String?, modifier: Modifier
 
 @Composable
 fun BarTextButton(text: String, modifier: Modifier = Modifier, color: Color = Runnel.colors.icon, style: TextStyle = Runnel.type.body, enabled: Boolean = true, onClick: () -> Unit) {
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
+    val source = remember { MutableInteractionSource() }; val pressed by source.collectIsPressedAsState()
     Box(modifier.height(44.dp).clickable(source, indication = null, enabled = enabled, onClick = onClick).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
         Text(text, style = style, color = color.copy(alpha = if (!enabled) 0.3f else if (pressed) 0.35f else 1f))
     }
 }
-
-@Composable fun Modifier.pressHighlight(onClick: () -> Unit): Modifier = pressHighlight(null, Unit, onClick)
-@Composable fun Modifier.pressHighlight(onLongClick: (() -> Unit)?, onClick: () -> Unit): Modifier = pressHighlight(onLongClick, Unit, onClick)
+@Composable fun Modifier.pressHighlight(onClick: () -> Unit): Modifier = pressHighlight(null, Unit, null, onClick)
+@Composable fun Modifier.pressHighlight(onLongClick: (() -> Unit)?, onClick: () -> Unit): Modifier = pressHighlight(onLongClick, Unit, null, onClick)
+@Composable fun Modifier.pressHighlight(onLongClick: (() -> Unit)?, key: Any?, onClick: () -> Unit): Modifier = pressHighlight(onLongClick, key, null, onClick)
 
 @Composable
-fun Modifier.pressHighlight(onLongClick: (() -> Unit)?, key: Any?, onClick: () -> Unit): Modifier {
-    val source = remember(key) { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
-    val highlight = Runnel.colors.highlight
-    if (onLongClick == null) return background(if (pressed) highlight else Color.Transparent).clickable(source, indication = null, onClick = onClick)
+fun Modifier.pressHighlight(onLongClick: (() -> Unit)?, key: Any?, onPressStart: (() -> Unit)?, onClick: () -> Unit): Modifier {
+    val source = remember(key) { MutableInteractionSource() }; val pressed by source.collectIsPressedAsState()
+    val highlight = Runnel.colors.highlight; val currentOnPress = rememberUpdatedState(onPressStart)
+    if (onLongClick == null) {
+        val base = background(if (pressed) highlight else Color.Transparent)
+        val downHook = if (onPressStart == null) base else base.pointerInput(key) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial); currentOnPress.value?.invoke() } }
+        return downHook.clickable(source, indication = null, onClick = onClick)
+    }
     val currentOnClick = remember(key) { mutableStateOf(onClick) }.apply { value = onClick }
     val currentOnLongClick = remember(key) { mutableStateOf(onLongClick) }.apply { value = onLongClick }
     val haptic = LocalHapticFeedback.current
@@ -115,6 +116,7 @@ fun Modifier.pressHighlight(onLongClick: (() -> Unit)?, key: Any?, onClick: () -
         .pointerInput(key, source) {
             detectTapGestures(
                 onPress = { offset ->
+                    currentOnPress.value?.invoke()
                     val press = PressInteraction.Press(offset)
                     coroutineScope {
                         val delayJob = launch { delay(100); source.emit(press) }
@@ -295,16 +297,14 @@ fun FeedIcon(title: String, url: String?, size: Dp = 16.dp, site: String? = null
 
 @Composable
 fun Thumbnail(url: String, size: Dp, modifier: Modifier = Modifier) {
-    val px = with(LocalDensity.current) { size.roundToPx() }
-    val ctx = LocalPlatformContext.current
+    val px = with(LocalDensity.current) { size.roundToPx() }; val ctx = LocalPlatformContext.current
     AsyncImage(remember(url, px) { ImageRequest.Builder(ctx).data(url).size(px).build() }, contentDescription = null, contentScale = ContentScale.Crop, modifier = modifier.size(size).clip(RoundedCornerShape(5.dp)).background(Runnel.colors.highlight))
 }
 
 @Composable
 fun GroupedSection(title: String? = null, footer: String? = null, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        if (title != null) Text(title, style = Runnel.type.footnote, color = Runnel.colors.secondaryLabel, modifier = Modifier.padding(start = 16.dp, top = 22.dp, bottom = 7.dp))
-        else Box(Modifier.padding(top = 22.dp))
+        if (title != null) Text(title, style = Runnel.type.footnote, color = Runnel.colors.secondaryLabel, modifier = Modifier.padding(start = 16.dp, top = 22.dp, bottom = 7.dp)) else Box(Modifier.padding(top = 22.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).background(Runnel.colors.cell), content = content)
         if (footer != null) Text(footer, style = Runnel.type.footnote, color = Runnel.colors.secondaryLabel, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp))
     }
@@ -312,10 +312,7 @@ fun GroupedSection(title: String? = null, footer: String? = null, content: @Comp
 
 @Composable
 fun GroupedRow(title: String, value: String? = null, titleColor: Color = Runnel.colors.label, valueColor: Color = Runnel.colors.secondaryLabel, centered: Boolean = false, onClick: (() -> Unit)? = null, trailing: @Composable (() -> Unit)? = null) {
-    Row(
-        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.pressHighlight(onClick) else Modifier).heightIn(min = 46.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (centered) Arrangement.Center else Arrangement.SpaceBetween,
-    ) {
+    Row(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.pressHighlight(onClick) else Modifier).heightIn(min = 46.dp).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (centered) Arrangement.Center else Arrangement.SpaceBetween) {
         Text(title, style = Runnel.type.body, color = titleColor, modifier = Modifier.weight(1f, fill = false))
         if (value != null) Text(value, style = Runnel.type.body, color = valueColor, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 12.dp))
         trailing?.invoke()
@@ -324,8 +321,7 @@ fun GroupedRow(title: String, value: String? = null, titleColor: Color = Runnel.
 
 @Composable
 fun <T> PickerRow(title: String, options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    val colors = Runnel.colors
+    var open by remember { mutableStateOf(false) }; val colors = Runnel.colors
     GroupedRow(title, value = options.firstOrNull { it.first == selected }?.second, onClick = { open = true }) {
         Box {
             Icon(RunnelIcons.ChevronDown, null, tint = colors.tertiaryLabel, modifier = Modifier.padding(start = 6.dp).size(16.dp))
@@ -354,14 +350,9 @@ private fun IosSlider(value: Float, onValueChange: (Float) -> Unit, range: Close
     fun fractionOf(v: Float) = if (span == 0f) 0f else ((v - range.start) / span).coerceIn(0f, 1f)
     fun snap(f: Float) = if (steps > 0) (f * (steps + 1)).roundToInt().toFloat() / (steps + 1) else f
     fun valueAt(f: Float) = range.start + snap(f.coerceIn(0f, 1f)) * span
-
-    val latestValue by rememberUpdatedState(value)
-    val latestOnChange by rememberUpdatedState(onValueChange)
-    val scope = rememberCoroutineScope()
+    val latestValue by rememberUpdatedState(value); val latestOnChange by rememberUpdatedState(onValueChange); val scope = rememberCoroutineScope()
     val settled = remember { Animatable(fractionOf(value)) }
-    var dragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(0f) }
-    var widthPx by remember { mutableIntStateOf(0) }
+    var dragging by remember { mutableStateOf(false) }; var dragFraction by remember { mutableFloatStateOf(0f) }; var widthPx by remember { mutableIntStateOf(0) }
     fun thumbFraction() = if (dragging) dragFraction else settled.value
     LaunchedEffect(value, range) { if (!dragging) settled.animateTo(fractionOf(value), Motion.ios(0.3f)) }
 
