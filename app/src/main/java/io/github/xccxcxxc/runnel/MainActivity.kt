@@ -75,7 +75,7 @@ class AccountSession(graph: AppGraph, initial: Account) {
     }
     val offlineImages = OfflineImages(db, prefs, { graph.readerImages }, scope)
     val sync = SyncEngine(db, prefs, backend, graph.http, scope, afterSync = { offlineImages.requestPrefetch() })
-    val repo = ArticleRepository(db, graph.prefs, prefs, flags, sync, graph.fullText)
+    val repo = ArticleRepository(db, graph.prefs, prefs, flags, sync, graph.fullText, scope)
     val canImportOpml: Boolean get() = localBackend != null
 
     suspend fun importOpml(entries: List<OpmlEntry>): Int = (localBackend?.import(entries) ?: 0).also { if (it > 0) sync.requestSyncAfterCurrent() }

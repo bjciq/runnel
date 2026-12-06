@@ -104,7 +104,7 @@ fun HomeScreen(
         },
     ) {
         item(key = "all", contentType = "source") {
-            Row(Modifier.testTag("row_all").fillMaxWidth().pressHighlight { onOpen(ArticleSource.All, model.filter, null) }.height(52.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.testTag("row_all").fillMaxWidth().pressHighlight(null, "all", { session.repo.prewarmList(ArticleSource.All, state.model.value.filter) }) { onOpen(ArticleSource.All, model.filter, null) }.height(52.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 val label = when (model.filter) { FilterMode.UNREAD -> "未读"; FilterMode.STARRED -> "星标"; FilterMode.ALL -> "全部文章" }
                 Text(label, style = Runnel.type.title, color = colors.label, modifier = Modifier.weight(1f))
                 CountLabel(if (showCounts) model.total else 0)
@@ -121,8 +121,9 @@ fun HomeScreen(
             }
         }
         fun LazyListScope.feedItem(key: String, feed: FeedRow, indent: Boolean) = item(key = key, contentType = "feed") {
-            FeedRowView(feed, indent = indent, showCount = showCounts, showFavicon = showFavicons, onLongClick = if (canManage) ({ editFeed(feed.id) }) else null) {
-                val m = state.model.value; onOpen(ArticleSource.Feed(feed.id, feed.title, feed.iconUrl), m.filter, SourceSequence(m.filter, m.sortSubs, m.orderedFeedIds))
+            val src = remember(feed.id, feed.title, feed.iconUrl) { ArticleSource.Feed(feed.id, feed.title, feed.iconUrl) }
+            FeedRowView(feed, indent = indent, showCount = showCounts, showFavicon = showFavicons, onLongClick = if (canManage) ({ editFeed(feed.id) }) else null, onPressStart = { session.repo.prewarmList(src, state.model.value.filter) }) {
+                val m = state.model.value; onOpen(src, m.filter, SourceSequence(m.filter, m.sortSubs, m.orderedFeedIds))
             }
         }
         val foldersBlock: LazyListScope.() -> Unit = {
@@ -130,7 +131,8 @@ fun HomeScreen(
             if (!state.foldersHidden) for (folder in model.folders) {
                 val open = state.collapsed[folder.id] != true
                 item(key = "folder:${folder.id}", contentType = "folder") {
-                    Row(Modifier.fillMaxWidth().pressHighlight { val m = state.model.value; onOpen(ArticleSource.Folder(folder.id, folder.title), m.filter, SourceSequence(m.filter, m.sortSubs, m.orderedFolderIds)) }.height(48.dp).padding(start = 8.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val src = remember(folder.id, folder.title) { ArticleSource.Folder(folder.id, folder.title) }
+                    Row(Modifier.fillMaxWidth().pressHighlight(null, folder.id, { session.repo.prewarmList(src, state.model.value.filter) }) { val m = state.model.value; onOpen(src, m.filter, SourceSequence(m.filter, m.sortSubs, m.orderedFolderIds)) }.height(48.dp).padding(start = 8.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(44.dp).clickable(remember { MutableInteractionSource() }, indication = null) { state.collapsed[folder.id] = open }, contentAlignment = Alignment.Center) {
                             Icon(RunnelIcons.ChevronDown, if (open) "收起" else "展开", tint = colors.icon, modifier = Modifier.size(16.dp).graphicsLayer { rotationZ = if (open) 0f else -90f })
                         }
@@ -165,8 +167,8 @@ private fun SectionHeader(text: String, collapsed: Boolean?, onToggle: () -> Uni
 }
 
 @Composable
-private fun FeedRowView(feed: FeedRow, indent: Boolean, showCount: Boolean, showFavicon: Boolean, onLongClick: (() -> Unit)?, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().pressHighlight(onLongClick, onClick).height(46.dp).padding(start = if (indent) 52.dp else 20.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun FeedRowView(feed: FeedRow, indent: Boolean, showCount: Boolean, showFavicon: Boolean, onLongClick: (() -> Unit)?, onPressStart: (() -> Unit)? = null, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().pressHighlight(onLongClick, feed.id, onPressStart, onClick).height(46.dp).padding(start = if (indent) 52.dp else 20.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
         if (showFavicon) { FeedIcon(feed.title, feed.iconUrl, size = 22.dp, site = feed.site); Spacer(Modifier.width(12.dp)) }
         Text(feed.title, style = Runnel.type.body, color = Runnel.colors.label, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         if (showCount) CountLabel(feed.count)

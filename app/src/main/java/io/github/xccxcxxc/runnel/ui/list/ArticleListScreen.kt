@@ -59,11 +59,12 @@ class LongIndex(capacity: Int) {
 }
 
 class BuiltList(val items: List<ArticleListItem>, val rows: List<ListRow>) {
-    val itemIndex: LongIndex by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        LongIndex(items.size).also { idx -> for (i in items.indices) idx[items[i].id] = i }
-    }
-    val rowIndex: LongIndex by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        LongIndex(items.size).also { idx -> for (i in rows.indices) (rows[i] as? ListRow.Article)?.let { idx[it.item.id] = i } }
+    val ids = ArrayList<Long>(items.size)
+    val itemIndex = LongIndex(items.size)
+    val rowIndex = LongIndex(items.size)
+    init {
+        for (i in items.indices) { val id = items[i].id; ids.add(id); itemIndex[id] = i }
+        for (i in rows.indices) (rows[i] as? ListRow.Article)?.let { rowIndex[it.item.id] = i }
     }
 }
 
@@ -93,7 +94,8 @@ class ArticleListState(
     }
 
     init {
-        reload()
+        val warm = account.repo.peekList(source, initialFilter)
+        if (warm != null && warm.size <= 500) { raw = warm; built = buildOrdered(warm, sortConfig.sort, sortConfig.groupBy) } else reload()
         scope.launch {
             account.sync.dataVersion.drop(1).collect {
                 val fresh = account.repo.loadList(source, filter)
@@ -152,7 +154,8 @@ class ArticleListState(
     fun open(articleId: Long): ReaderSession? {
         val snapshot = built ?: return null
         val index = snapshot.itemIndex[articleId] ?: return null
-        return ReaderSession(snapshot.items.map { it.id }, index, source, filter, sequence).also { session = it }
+        account.repo.prewarmReader(articleId)
+        return ReaderSession(snapshot.ids, index, source, filter, sequence).also { session = it }
     }
 
     private suspend fun build(all: List<ArticleListItem>, q: String, cfg: ListSortConfig): BuiltList =
@@ -413,7 +416,7 @@ fun ArticleListScreen(
                             SwipeKind.NONE -> null
                         }
                         SwipeRow(swipe(settings.swipeRight), swipe(settings.swipeLeft), if (menuFor?.item?.id == item.id) Modifier.alpha(0f) else Modifier, item.id) {
-                            ArticleRow(item, read, starred, showFavicon = settings.showFavicons, showPreview = settings.textPreview, thumbSize = thumbSize, onLongClick = { openMenu(item, row.key) }) {
+                            ArticleRow(item, read, starred, showFavicon = settings.showFavicons, showPreview = settings.textPreview, thumbSize = thumbSize, onLongClick = { openMenu(item, row.key) }, onPressStart = { if (!listState.isScrollInProgress) repo.prewarmReader(item.id) }) {
                                 val visible = listState.layoutInfo.visibleItemsInfo
                                 val rowIdx = state.built?.rowIndex?.get(item.id)?.plus(1) ?: -1
                                 val vis = if (visible.isEmpty()) "vis=[]" else "vis=[${visible.first().index}(${visible.first().key})..${visible.last().index}(${visible.last().key})]"
@@ -454,10 +457,10 @@ fun ArticleListScreen(
 fun ArticleRow(
     item: ArticleListItem, read: Boolean, starred: Boolean, showFeed: Boolean = true, clock: Boolean = true,
     showFavicon: Boolean = true, showPreview: Boolean = true, thumbSize: Dp? = ThumbSize,
-    onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null, onPressStart: (() -> Unit)? = null, onClick: () -> Unit,
 ) {
     val colors = Runnel.colors
-    Row(Modifier.fillMaxWidth().pressHighlight(onLongClick, item.id, onClick).padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 14.dp)) {
+    Row(Modifier.fillMaxWidth().pressHighlight(onLongClick, item.id, onPressStart, onClick).padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 14.dp)) {
         if (showFavicon) { FeedIcon(item.feedTitle, item.feedIcon, size = 18.dp, site = item.feedSite, modifier = Modifier.padding(top = 2.dp)); Spacer(Modifier.width(8.dp)) }
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -548,8 +551,8 @@ fun SearchScreen(onBack: () -> Unit, onOpenArticle: (ReaderSession) -> Unit) {
         LazyColumn(Modifier.fillMaxSize(), rememberLazyListState(), PaddingValues(top = top, bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 16.dp), flingBehavior = listFling()) {
             if (results != null && results.isEmpty()) item(key = "empty") { Text("没有找到“${state.query.value}”", style = Runnel.type.subhead, color = colors.secondaryLabel, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = 64.dp)) }
             if (results != null) items(results, key = { it.id }, contentType = { if (it.thumbUrl != null) "row_thumb" else "row" }) { item ->
-                ArticleRow(item, read = flags.read[item.id] ?: item.isRead, starred = flags.starred[item.id] ?: item.isStarred, showFeed = true, clock = false) {
-                    keyboard?.hide(); onOpenArticle(ReaderSession(results.map { it.id }, results.indexOf(item)))
+                ArticleRow(item, read = flags.read[item.id] ?: item.isRead, starred = flags.starred[item.id] ?: item.isStarred, showFeed = true, clock = false, onPressStart = { account.repo.prewarmReader(item.id) }) {
+                    account.repo.prewarmReader(item.id); keyboard?.hide(); onOpenArticle(ReaderSession(results.map { it.id }, results.indexOf(item)))
                 }
             }
         }

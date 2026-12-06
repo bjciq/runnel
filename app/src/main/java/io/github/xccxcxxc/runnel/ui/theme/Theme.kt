@@ -107,10 +107,10 @@ object Motion {
     const val SHEET_BEHIND_SCALE = 0.92f
     fun <T> ios(response: Float, dampingFraction: Float = 1f, visibilityThreshold: T? = null): SpringSpec<T> =
         spring(dampingRatio = dampingFraction, stiffness = (2 * PI / (response / speed)).let { (it * it).toFloat() }, visibilityThreshold = visibilityThreshold)
-    val navigation: SpringSpec<Float> get() = ios(0.42f, 1f, 0.0005f)
-    val navigationRelease: SpringSpec<Float> get() = ios(0.35f, 1f, 0.0005f)
-    val sheet: SpringSpec<Float> get() = ios(0.5f, 1f, 0.0005f)
-    val sheetRelease: SpringSpec<Float> get() = ios(0.4f, 1f, 0.0005f)
+    val navigation: SpringSpec<Float> get() = ios(0.36f, 1f, 0.003f)
+    val navigationRelease: SpringSpec<Float> get() = ios(0.30f, 1f, 0.003f)
+    val sheet: SpringSpec<Float> get() = ios(0.45f, 1f, 0.003f)
+    val sheetRelease: SpringSpec<Float> get() = ios(0.35f, 1f, 0.003f)
     val snappy: SpringSpec<Float> get() = ios(0.3f, 0.86f, 0.5f)
     val iosDecay: DecayAnimationSpec<Float> = exponentialDecay(frictionMultiplier = 0.477f, absVelocityThreshold = 0.5f)
 }

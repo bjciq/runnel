@@ -90,9 +90,10 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
     val canPop by derivedStateOf { stack.size > 1 }
     internal var onEntryRemoved: (NavEntry) -> Unit = {}
     private var job: Job? = null
+    private var kind: String? = null
     val top: NavEntry get() = stack.last()
 
-    private fun transition(kind: String?) { transitioning = kind != null; PerfMonitor.setTransition(kind) }
+    private fun transition(k: String?) { kind = k; transitioning = k != null; PerfMonitor.setTransition(k) }
 
     fun push(route: Route) {
         if (transitioning) return
@@ -102,7 +103,7 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
         job = scope.launch {
             awaitOffscreenReady(entry)
             animate(0f, 1f, animationSpec = Motion.navigation) { v, _ -> progress = v }
-            transition(null)
+            progress = 1f; transition(null)
         }
     }
 
@@ -115,7 +116,7 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
         job = scope.launch {
             awaitOffscreenReady(entry)
             animate(0f, 1f, animationSpec = Motion.navigation) { v, _ -> progress = v }
-            entry.enterFromBottom = false
+            progress = 1f; entry.enterFromBottom = false
             if (stack.remove(old)) { old.dispose(); onEntryRemoved(old) }
             transition(null)
         }
@@ -123,13 +124,15 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
 
     private suspend fun awaitOffscreenReady(entry: NavEntry) {
         withFrameNanos { }
-        if (entry.route.waitsForContent) withTimeoutOrNull(150L) { entry.contentReady.await() }
-        withFrameNanos { }
+        if (entry.route.waitsForContent && !entry.contentReady.isCompleted) {
+            withTimeoutOrNull(120L) { entry.contentReady.await() }
+            if (entry.route is Route.Articles) withFrameNanos { }
+        }
     }
 
     fun pop() {
-        if (stack.size <= 1 || transitioning) return
-        transition("返回")
+        if (stack.size <= 1 || (transitioning && kind != "推入")) return
+        job?.cancel(); transition("返回")
         job = scope.launch { animate(progress, 0f, animationSpec = Motion.navigation) { v, _ -> progress = v }; removeTop() }
     }
 
@@ -155,7 +158,7 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
                 tracker.addDataPoint(System.nanoTime() / 1_000_000, p)
             }
         } catch (e: CancellationException) {
-            if (stack.lastOrNull() === target) job = scope.launch { animate(progress, 1f, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }; transition(null) }
+            if (stack.lastOrNull() === target) job = scope.launch { animate(progress, 1f, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }; progress = 1f; transition(null) }
             throw e
         }
         val velocity = runCatching { tracker.calculateVelocity() }.getOrDefault(0f).coerceAtMost(0f)
@@ -176,7 +179,7 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
         val commit = velocity > 0.8f || (progress < 0.55f && velocity > -0.3f)
         job = scope.launch {
             if (commit) { animate(progress, 0f, initialVelocity = -velocity.coerceAtLeast(0f), animationSpec = Motion.navigationRelease) { v, _ -> progress = v }; removeTop() }
-            else { animate(progress, 1f, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }; transition(null) }
+            else { animate(progress, 1f, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }; progress = 1f; transition(null) }
         }
     }
 
