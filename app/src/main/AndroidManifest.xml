@@ -19,10 +19,10 @@
         <!-- macrobenchmark 需要能从 shell profile release 包 -->
         <profileable android:shell="true" />
 
-        <!-- 全屏看视频时转成横屏：自己处理旋转，不重建 Activity（重建会把正在播放的 WebView 回收掉） -->
+        <!-- 全屏看视频转屏、系统日夜深浅色切换：自己处理，不重建 Activity（避免回收正在播放的 WebView 或重置导航栈） -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize" />

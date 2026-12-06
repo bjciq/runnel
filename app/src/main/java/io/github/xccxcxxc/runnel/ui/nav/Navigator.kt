@@ -32,6 +32,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 import kotlin.math.abs
 
 sealed interface Route {
@@ -115,7 +116,7 @@ class NavEntry(val route: Route, val id: Int) {
 }
 
 val LocalNavEntry = compositionLocalOf<NavEntry> { error("no NavEntry") }
-val LocalNavigator = compositionLocalOf<Navigator> { error("no Navigator") }
+val LocalNavigator = compositionLocalOf<Navigator?> { null }
 
 /**
  * 按在滑块上的那根手指：全屏右滑返回（页面栈、表单二级页）看到它就放手，横着拖滑块不会变成返回。
@@ -148,6 +149,7 @@ fun BlockSwipeBack(block: Boolean) {
  */
 @Stable
 class Navigator(start: List<Route>, private val scope: CoroutineScope) {
+    val sessionId: String = UUID.randomUUID().toString()
     private var nextId = 0
     val stack = mutableStateListOf<NavEntry>().apply { start.forEach { add(NavEntry(it, nextId++)) } }
     var progress by mutableFloatStateOf(1f)
@@ -239,8 +241,8 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
 
     /** 系统预测性返回手势：页面跟手平移；取消则弹回，确认则带手指速度完成返回。 */
     suspend fun handleBackGesture(events: Flow<BackEventCompat>) {
-        if (stack.size <= 1) return
-        job?.cancel()
+        if (stack.size <= 1 || transitioning) return
+        val target = top
         transition("返回")
         val tracker = VelocityTracker1D(isDataDifferential = false)
         var startX = Float.NaN
@@ -251,15 +253,19 @@ class Navigator(start: List<Route>, private val scope: CoroutineScope) {
                 progress = p
                 tracker.addDataPoint(System.nanoTime() / 1_000_000, p)
             }
-            val velocity = runCatching { tracker.calculateVelocity() }.getOrDefault(0f).coerceAtMost(0f)
-            animate(progress, 0f, initialVelocity = velocity, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }
-            removeTop()
         } catch (e: CancellationException) {
-            job = scope.launch {
-                animate(progress, 1f, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }
-                transition(null)
+            if (stack.lastOrNull() === target) {
+                job = scope.launch {
+                    animate(progress, 1f, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }
+                    transition(null)
+                }
             }
             throw e
+        }
+        val velocity = runCatching { tracker.calculateVelocity() }.getOrDefault(0f).coerceAtMost(0f)
+        job = scope.launch {
+            animate(progress, 0f, initialVelocity = velocity, animationSpec = Motion.navigationRelease) { v, _ -> progress = v }
+            if (stack.lastOrNull() === target && stack.size > 1) removeTop()
         }
     }
 

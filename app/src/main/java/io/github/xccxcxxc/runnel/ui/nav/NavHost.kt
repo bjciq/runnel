@@ -12,6 +12,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -37,8 +39,8 @@ import androidx.compose.ui.unit.dp
  */
 @Composable
 fun NavHost(navigator: Navigator, content: @Composable (NavEntry) -> Unit) {
-    val holder = rememberSaveableStateHolder()
-    SideEffect { navigator.onEntryRemoved = { holder.removeState(it.id) } }
+    val holder = rememberSessionStateHolder(navigator)
+    SideEffect { navigator.onEntryRemoved = { holder.removeState("${navigator.sessionId}:${it.id}") } }
 
     PredictiveBackHandler(enabled = navigator.canPop) { events -> navigator.handleBackGesture(events) }
 
@@ -53,7 +55,8 @@ fun NavHost(navigator: Navigator, content: @Composable (NavEntry) -> Unit) {
         val under = stack.getOrNull(stack.size - 2)
         val vertical = top.enterFromBottom
         for (entry in stack.takeLast(3)) {
-            key(entry.id) {
+            val stateKey = "${navigator.sessionId}:${entry.id}"
+            key(stateKey) {
                 val isTop = entry === top
                 val isUnder = entry === under
                 // 位移和透明度都放在最外层的 graphicsLayer 里；阴影/变暗是单独的小图层，
@@ -68,17 +71,19 @@ fun NavHost(navigator: Navigator, content: @Composable (NavEntry) -> Unit) {
                         .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
                 } else if (!isUnder) {
                     // 第三层：只留在组合里，不画，也不进无障碍树（TalkBack 不该读到看不见的页面）
-                    Modifier.graphicsLayer { alpha = 0f }.clearAndSetSemantics {}
+                    Modifier.graphicsLayer { alpha = 0f }.clearAndSetSemantics {}.blockTouches()
                 } else {
-                    Modifier.graphicsLayer {
-                        val p = navigator.progress
-                        // 从下往上进场时，下层整页跟着往上顶走（像阅读页上下翻篇）；横向时只退 30%（iOS 推入）
-                        if (vertical) translationY = -p * size.height else translationX = -0.3f * p * size.width
-                        alpha = if (p >= 0.999f && !navigator.transitioning) 0f else 1f
-                    }
+                    Modifier
+                        .graphicsLayer {
+                            val p = navigator.progress
+                            // 从下往上进场时，下层整页跟着往上顶走（像阅读页上下翻篇）；横向时只退 30%（iOS 推入）
+                            if (vertical) translationY = -p * size.height else translationX = -0.3f * p * size.width
+                            alpha = if (p >= 0.999f && !navigator.transitioning) 0f else 1f
+                        }
+                        .blockTouches()
                 }
                 Box(Modifier.fillMaxSize().then(container)) {
-                    holder.SaveableStateProvider(entry.id) {
+                    holder.SaveableStateProvider(stateKey) {
                         CompositionLocalProvider(LocalNavEntry provides entry, LocalNavigator provides navigator) { content(entry) }
                     }
                     if (isTop && !vertical) {
@@ -147,6 +152,32 @@ private fun Modifier.fullScreenSwipeBack(navigator: Navigator): Modifier = point
         } finally {
             // 手势被取消（例如页面被移除）时也要收尾，否则 transitioning 会一直为 true
             if (dragging && !ended) navigator.endDragBack(0f)
+        }
+    }
+}
+
+/**
+ * Navigator 自身是非持久化的 remember，页面栈重建会从 0 重新发号；
+ * 这里屏蔽外层 Activity 的 SaveableStateRegistry，仅在当前 Navigator 会话内保存滑出栈顶 3 层的页面状态，
+ * 避免跨进程/配置重建时旧会话的 entry.id 脏状态劫持新页面的 PagerState / LazyListState，也避免往 Bundle 堆积旧状态。
+ */
+@Composable
+private fun rememberSessionStateHolder(navigator: Navigator): SaveableStateHolder {
+    lateinit var holder: SaveableStateHolder
+    key(navigator.sessionId) {
+        CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+            holder = rememberSaveableStateHolder()
+        }
+    }
+    return holder
+}
+
+/** 拦截并消费非顶层页面上的所有触摸，防止转场露出的下层页面误响应点击或滑动。 */
+private fun Modifier.blockTouches(): Modifier = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            event.changes.forEach { it.consume() }
         }
     }
 }

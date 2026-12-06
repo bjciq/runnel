@@ -14,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -77,7 +78,9 @@ class AccountsTest {
         rule.onAllNodes(hasText(unread.toString())).onFirst().assertExists()
 
         rule.onNodeWithTag("account_${demo.id}").performClick()
-        rule.waitUntilAtLeastOneExists(hasText("Maple Notes"), 10_000)
+        // 默认“文件夹优先”展开三个文件夹后，未归类的 Maple Notes 在首屏下方，先等文件夹加载再滚过去核对
+        rule.waitUntilAtLeastOneExists(hasText("极客周刊"), 10_000)
+        rule.onNodeWithTag("home_list").performScrollToNode(hasText("Maple Notes"))
         // 演示账号不能添加订阅
         rule.onNodeWithContentDescription("添加订阅").assertDoesNotExist()
         rule.waitForIdle()
@@ -85,7 +88,8 @@ class AccountsTest {
 
         scenario?.close()
         launch()
-        rule.waitUntilAtLeastOneExists(hasText("Maple Notes"), 30_000)
+        rule.waitUntilAtLeastOneExists(hasText("极客周刊"), 30_000)
+        rule.onNodeWithTag("home_list").performScrollToNode(hasText("Maple Notes"))
     }
 
     @Test

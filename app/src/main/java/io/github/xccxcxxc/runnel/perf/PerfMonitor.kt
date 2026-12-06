@@ -36,6 +36,7 @@ object PerfMonitor {
         val visibleRange: String,
         val scrolling: Boolean,
         val prefetch: Boolean,
+        val readerId: Long? = null,
     )
 
     private val perScreen = java.util.concurrent.ConcurrentHashMap<String, ScreenStats>()
@@ -157,6 +158,25 @@ object PerfMonitor {
         if (outcome.startsWith("BLOCK")) Log.w("RunnelClick", msg) else Log.i("RunnelClick", msg)
     }
 
+    /** 记录阅读页首次落定的文章 ID，回填到最近一次 OPEN 点击记录，便于真机核对是否与所点文章一致。 */
+    fun recordReaderOpened(readerId: Long) {
+        if (readerId < 0L) return
+        var matched: ClickEvent? = null
+        synchronized(clickEvents) {
+            val idx = clickEvents.indexOfFirst { it.outcome == "OPEN" && it.readerId == null }
+            if (idx >= 0) {
+                val updated = clickEvents[idx].copy(readerId = readerId)
+                clickEvents[idx] = updated
+                matched = updated
+            }
+        }
+        matched?.let { e ->
+            if (e.itemId != readerId) {
+                Log.e("RunnelClick", "MISMATCH clickId=${e.itemId} readerId=$readerId row=${e.rowIndex} title=\"${e.title}\"")
+            }
+        }
+    }
+
     /** 最近的文章列表点击记录，新的在前。 */
     fun recentListClicks(): List<ClickEvent> = synchronized(clickEvents) { clickEvents.toList() }
 
@@ -176,6 +196,10 @@ object PerfMonitor {
                 append(fmt.format(Date(e.timeMillis)))
                 append(" [").append(e.outcome).append("]")
                 append(" id=").append(e.itemId)
+                if (e.readerId != null) {
+                    append(" reader=").append(e.readerId)
+                    if (e.readerId != e.itemId) append("(MISMATCH!)")
+                }
                 append(" row=").append(e.rowIndex)
                 append(" scroll=").append(e.scrolling)
                 append(" prefetch=").append(e.prefetch)

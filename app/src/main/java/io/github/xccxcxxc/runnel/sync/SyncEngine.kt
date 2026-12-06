@@ -5,6 +5,7 @@ import androidx.compose.runtime.Immutable
 import io.github.xccxcxxc.runnel.data.AccountPrefs
 import io.github.xccxcxxc.runnel.data.db.FeedEntity
 import io.github.xccxcxxc.runnel.data.db.RunnelDatabase
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +63,8 @@ class SyncEngine(
     private val afterSync: () -> Unit = {},
 ) {
     private val mutex = Mutex()
+    private val syncLock = Any()
+    private var activeSync: CompletableDeferred<Result<Int>>? = null
     private val _state = MutableStateFlow<SyncState>(SyncState.Idle)
     val state: StateFlow<SyncState> = _state.asStateFlow()
 
@@ -84,7 +87,7 @@ class SyncEngine(
     /** 正在同步时等它结束再同步一次（导入 OPML 后，新订阅源要被抓到）。 */
     fun requestSyncAfterCurrent() {
         scope.launch {
-            mutex.withLock { }
+            synchronized(syncLock) { activeSync }?.runCatching { await() }
             sync()
         }
     }
@@ -105,32 +108,48 @@ class SyncEngine(
         }
     }
 
-    /** 返回新增文章数；正在同步时直接返回 0。 */
+    /** 返回新增文章数；若已有同步正在进行，则等待并复用该次同步结果。 */
     suspend fun sync(): Result<Int> {
-        if (!mutex.tryLock()) return Result.success(0)
+        val (deferred, isLeader) = synchronized(syncLock) {
+            val existing = activeSync
+            if (existing != null) existing to false
+            else CompletableDeferred<Result<Int>>().also { activeSync = it } to true
+        }
+        if (!isLeader) return deferred.await()
         return try {
-            _state.value = SyncState.Running(SyncProgress("正在同步"))
-            val added = withContext(Dispatchers.IO) {
-                backend.sync { next ->
-                    _state.update { prev -> SyncState.Running(mergeProgress((prev as? SyncState.Running)?.progress, next)) }
-                }.also { cleanup() }
+            val result = mutex.withLock {
+                try {
+                    _state.value = SyncState.Running(SyncProgress("正在同步"))
+                    val added = withContext(Dispatchers.IO) {
+                        backend.sync { next ->
+                            _state.update { prev -> SyncState.Running(mergeProgress((prev as? SyncState.Running)?.progress, next)) }
+                        }.also { cleanup() }
+                    }
+                    val now = System.currentTimeMillis()
+                    prefs.lastSyncAt = now
+                    _lastSyncAt.value = now
+                    if (added > 0) _dataVersion.value++
+                    _state.value = SyncState.Idle
+                    // 图标在后台慢慢找，不拖慢同步
+                    if (backend.findsIcons) scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
+                    afterSync()
+                    Result.success(added)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    Log.w(TAG, "sync failed", e)
+                    _state.value = SyncState.Failed(e.message ?: e.javaClass.simpleName)
+                    Result.failure(e)
+                }
             }
-            val now = System.currentTimeMillis()
-            prefs.lastSyncAt = now
-            _lastSyncAt.value = now
-            if (added > 0) _dataVersion.value++
-            _state.value = SyncState.Idle
-            // 图标在后台慢慢找，不拖慢同步
-            if (backend.findsIcons) scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
-            afterSync()
-            Result.success(added)
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-            Log.w(TAG, "sync failed", e)
-            _state.value = SyncState.Failed(e.message ?: e.javaClass.simpleName)
-            Result.failure(e)
+            deferred.complete(result)
+            result
+        } catch (t: Throwable) {
+            deferred.completeExceptionally(t)
+            throw t
         } finally {
-            mutex.unlock()
+            synchronized(syncLock) {
+                if (activeSync === deferred) activeSync = null
+            }
         }
     }
 

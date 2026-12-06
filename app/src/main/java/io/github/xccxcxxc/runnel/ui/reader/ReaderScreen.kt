@@ -34,7 +34,6 @@ import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -87,6 +86,7 @@ import io.github.xccxcxxc.runnel.content.PageVideo
 import io.github.xccxcxxc.runnel.data.ArticleSource
 import io.github.xccxcxxc.runnel.data.Settings
 import io.github.xccxcxxc.runnel.data.db.ReaderArticle
+import io.github.xccxcxxc.runnel.perf.PerfMonitor
 import io.github.xccxcxxc.runnel.ui.components.ActionSheet
 import io.github.xccxcxxc.runnel.ui.components.SheetAction
 import io.github.xccxcxxc.runnel.ui.components.BarButton
@@ -257,18 +257,24 @@ fun ReaderScreen(session: ReaderSession, onBack: () -> Unit) {
     val colors = Runnel.colors
     val scope = rememberCoroutineScope()
     val view = LocalView.current
-    val pagerState = rememberPagerState(initialPage = session.currentIndex) { session.ids.size }
+    val pagerState = remember(session) { PagerState(currentPage = session.currentIndex) { session.ids.size } }
     // 按手指距离算（要拉得更远、更粘，和列表上拉一样，2026-10-20；以前是位移 72dp ≈ 手指 140dp）
     val pullThreshold = with(LocalDensity.current) { 220.dp.toPx() }
 
     // 停在哪篇：记录位置给列表，按设置标为已读
     LaunchedEffect(pagerState) {
+        var firstSettled = true
         snapshotFlow { pagerState.settledPage }.collect { page ->
             session.currentIndex = page
-            state.currentId = session.ids.getOrNull(page) ?: -1L
+            val id = session.ids.getOrNull(page) ?: -1L
+            state.currentId = id
+            if (firstSettled) {
+                firstSettled = false
+                PerfMonitor.recordReaderOpened(id)
+            }
             state.barsVisible = true
-            if (account.prefs.settings.value.markReadOnOpen) session.ids.getOrNull(page)?.let { account.repo.markReadIfUnread(it) }
-            session.ids.getOrNull(page)?.let { state.autoFullText(it) }
+            if (account.prefs.settings.value.markReadOnOpen && id != -1L) account.repo.markReadIfUnread(id)
+            if (id != -1L) state.autoFullText(id)
         }
     }
 

@@ -1,9 +1,13 @@
 package io.github.xccxcxxc.runnel
 
 import android.app.Application
+import androidx.activity.BackEventCompat
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshots.SnapshotStateObserver
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -26,12 +30,16 @@ import io.github.xccxcxxc.runnel.ui.list.ArticleListScreen
 import io.github.xccxcxxc.runnel.ui.list.ArticleListState
 import io.github.xccxcxxc.runnel.ui.nav.LocalNavEntry
 import io.github.xccxcxxc.runnel.ui.nav.NavEntry
+import io.github.xccxcxxc.runnel.ui.nav.NavHost
+import io.github.xccxcxxc.runnel.ui.nav.Navigator
 import io.github.xccxcxxc.runnel.ui.nav.ReaderSession
 import io.github.xccxcxxc.runnel.ui.nav.Route
 import io.github.xccxcxxc.runnel.ui.reader.ReaderScreen
 import io.github.xccxcxxc.runnel.ui.reader.ReaderState
 import io.github.xccxcxxc.runnel.ui.theme.RunnelTheme
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -227,6 +235,145 @@ class ArticleSelectionTest {
             assertEquals("首屏绘出前只加载当前文章数据，不抢占查询", setOf(127L), state.cachedArticleIds())
             assertNull("首屏绘出前不加载上一篇正文", state.webViews[128L]?.tag)
             assertNull("首屏绘出前不加载下一篇正文", state.webViews[126L]?.tag)
+        }
+    }
+
+    @Test
+    fun savedStateRestoreDoesNotHijackReaderPageWhenEntryIdCollides() {
+        val restorationTester = StateRestorationTester(rule)
+        var currentNavigator: Navigator? = null
+        restorationTester.setContent {
+            RunnelTheme(graph.prefs.settings.value) {
+                val scope = rememberCoroutineScope()
+                val navigator = remember {
+                    Navigator(listOf(Route.Accounts, Route.Home(account.id)), scope)
+                }
+                currentNavigator = navigator
+                CompositionLocalProvider(LocalAccount provides account) {
+                    NavHost(navigator) { navEntry ->
+                        when (val r = navEntry.route) {
+                            is Route.Articles -> ArticleListScreen(
+                                source = r.source,
+                                filter = r.filter,
+                                sequence = r.sequence,
+                                onBack = navigator::pop,
+                                onOpenArticle = { navigator.push(Route.Reader(account.id, it)) },
+                                onReplace = { s, f, seq -> navigator.replaceTop(Route.Articles(account.id, s, f, seq)) },
+                            )
+                            is Route.Reader -> ReaderScreen(r.session, onBack = navigator::pop)
+                            else -> androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier)
+                        }
+                    }
+                }
+            }
+        }
+
+        fun nav(): Navigator = checkNotNull(currentNavigator)
+        fun waitNavIdle() {
+            rule.waitUntil(15_000) { !nav().transitioning }
+            rule.waitForIdle()
+        }
+
+        val ids = (300L downTo 1L).toList()
+        // 旧会话：Accounts(0), Home(1) -> Articles(2) 滚到深处 -> Reader(3) 退出 -> Reader(4) 停在远端 page=50 (id=250)
+        rule.runOnIdle { nav().push(Route.Articles(account.id, ArticleSource.All, FilterMode.ALL)) }
+        rule.waitUntil(15_000) { rule.onAllNodes(hasText("300 篇文章")).fetchSemanticsNodes().isNotEmpty() && !nav().transitioning }
+        repeat(6) {
+            rule.onNodeWithTag("article_list").performTouchInput { swipeUp(startY = bottom * 0.75f, endY = top + 120f, durationMillis = 80) }
+            rule.waitForIdle()
+        }
+        assertTrue("旧会话列表应已滚离顶部", rule.onAllNodes(hasText("文章 300")).fetchSemanticsNodes().isEmpty())
+
+        rule.runOnIdle { nav().push(Route.Reader(account.id, ReaderSession(ids, startIndex = 0))) }
+        waitNavIdle()
+        rule.runOnIdle { nav().pop() }
+        waitNavIdle()
+
+        val oldRemoteSession = ReaderSession(ids, startIndex = 50)
+        rule.runOnIdle { nav().push(Route.Reader(account.id, oldRemoteSession)) }
+        waitNavIdle()
+        rule.runOnIdle {
+            assertEquals(4, nav().top.id)
+            assertEquals(50, oldRemoteSession.currentIndex)
+        }
+
+        // 模拟后台进程被回收或 uiMode 切换后携带旧 savedInstanceState 重建：Navigator 从 0 重新发号，SaveableStateHolder 触发恢复
+        restorationTester.emulateSavedInstanceStateRestore()
+        waitNavIdle()
+
+        // 新会话重放真机 3 次操作：进列表(2)应从顶部开始，不被旧会话 entry.id=2 的滚动位置污染
+        rule.runOnIdle { nav().push(Route.Articles(account.id, ArticleSource.All, FilterMode.ALL)) }
+        rule.waitUntil(15_000) { rule.onAllNodes(hasText("300 篇文章")).fetchSemanticsNodes().isNotEmpty() && !nav().transitioning }
+        rule.waitForIdle()
+        assertTrue("新会话的列表必须从顶部开始，不被旧会话 entry.id=2 的 LazyListState 污染", rule.onAllNodes(hasText("文章 300")).fetchSemanticsNodes().isNotEmpty())
+
+        val firstSession = ReaderSession(ids, startIndex = 2)
+        rule.runOnIdle { nav().push(Route.Reader(account.id, firstSession)) }
+        waitNavIdle()
+        rule.runOnIdle {
+            assertEquals(3, nav().top.id)
+            assertEquals(2, firstSession.currentIndex)
+            nav().pop()
+        }
+        waitNavIdle()
+
+        // 通过真实点击打开列表可见行（分配 entry.id=4），同时核对 PerfMonitor 回填的 readerId
+        PerfMonitor.clearClickLog()
+        rule.onNodeWithText("文章 299").performTouchInput { click() }
+        waitNavIdle()
+        val readerState = nav().top.retain<ReaderState>("reader") { error("阅读状态尚未创建") }
+        rule.waitUntil(15_000) { readerState.currentId != -1L }
+        rule.runOnIdle {
+            val currentSession = (nav().top.route as Route.Reader).session
+            assertEquals(4, nav().top.id)
+            assertEquals("不能被旧会话 entry.id=4 的 PagerState(page=50) 劫持", 1, currentSession.currentIndex)
+            assertEquals(299L, readerState.currentId)
+            val clickLog = PerfMonitor.recentListClicks().first()
+            assertEquals("OPEN", clickLog.outcome)
+            assertEquals(299L, clickLog.itemId)
+            assertEquals(299L, clickLog.readerId)
+            assertTrue(PerfMonitor.formatClickLog(true, true).contains("id=299 reader=299"))
+        }
+    }
+
+    @Test
+    fun backGestureCommitCompletesEvenWhenGestureScopeCancelsAfterCollect() {
+        var currentNavigator: Navigator? = null
+        var gestureScope: kotlinx.coroutines.CoroutineScope? = null
+        rule.setContent {
+            val scope = rememberCoroutineScope()
+            gestureScope = rememberCoroutineScope()
+            val navigator = remember {
+                Navigator(
+                    listOf(
+                        Route.Accounts,
+                        Route.Home(account.id),
+                        Route.Articles(account.id, ArticleSource.All, FilterMode.ALL),
+                    ),
+                    scope,
+                ).also { it.widthPx = 400f }
+            }
+            currentNavigator = navigator
+        }
+        val nav = checkNotNull(currentNavigator)
+        val caller = checkNotNull(gestureScope)
+        rule.runOnIdle {
+            assertEquals(3, nav.stack.size)
+            val job = caller.launch {
+                nav.handleBackGesture(
+                    flow {
+                        emit(BackEventCompat(0f, 100f, 0f, BackEventCompat.EDGE_LEFT))
+                        emit(BackEventCompat(240f, 100f, 0.6f, BackEventCompat.EDGE_LEFT))
+                    },
+                )
+            }
+            // events.collect 在 Unconfined/Immediate 下已结束（用户松手确认返回），此时取消手势调用方协程模拟重组/重入取消
+            job.cancel()
+        }
+        rule.waitUntil(15_000) { !nav.transitioning }
+        rule.runOnIdle {
+            assertEquals("确认返回后即使手势调用方协程取消，页面也必须完成出栈而非弹回", 2, nav.stack.size)
+            assertEquals(1f, nav.progress)
         }
     }
 }

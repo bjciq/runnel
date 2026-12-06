@@ -93,6 +93,7 @@ import io.github.xccxcxxc.runnel.ui.components.TopMenuSection
 import io.github.xccxcxxc.runnel.ui.components.pressHighlight
 import io.github.xccxcxxc.runnel.ui.dayLabel
 import io.github.xccxcxxc.runnel.ui.nav.LocalNavEntry
+import io.github.xccxcxxc.runnel.ui.nav.LocalNavigator
 import io.github.xccxcxxc.runnel.ui.nav.ReaderSession
 import io.github.xccxcxxc.runnel.ui.theme.Runnel
 import kotlinx.coroutines.CoroutineScope
@@ -335,6 +336,7 @@ fun ArticleListScreen(
 ) {
     val graph = Graph.get()
     val entry = LocalNavEntry.current
+    val navigator = LocalNavigator.current
     val account = LocalAccount.current
     val state = entry.retain("list") { ArticleListState(graph, account, entry.scope, source, filter, sequence) }
     val repo = account.repo
@@ -729,6 +731,10 @@ fun ArticleListScreen(
                                 val visible = listState.layoutInfo.visibleItemsInfo
                                 val rowIdx = state.built?.rowIndex?.get(item.id)?.plus(1) ?: -1
                                 val vis = visibleSummary(visible)
+                                if (navigator?.transitioning == true) {
+                                    PerfMonitor.recordListClick("BLOCK_TRANSITION", item.id, rowIdx, item.title, vis, listState.isScrollInProgress, listPrefetch)
+                                    return@ArticleRow
+                                }
                                 if (listState.isScrollInProgress) {
                                     PerfMonitor.recordListClick("BLOCK_SCROLLING", item.id, rowIdx, item.title, vis, true, listPrefetch)
                                     return@ArticleRow
