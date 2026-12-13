@@ -54,7 +54,7 @@ class RunnelApp : Application() {
                 .diskCache { DiskCache.Builder().directory(ctx.cacheDir.resolve("images").toOkioPath()).maxSizeBytes(256L * 1024 * 1024).build() }
                 .build()
         }
-        if (graph.prefs.upgradedToMultiAccount) SyncWorker.cancelLegacy(this)
+        SyncWorker.cancelLegacy(this)
         graph.prefs.accounts.value.forEach { graph.scheduleBackgroundSync(it.id) }
     }
 }
@@ -136,15 +136,26 @@ class AppGraph(val app: Application) {
         scope.launch(Dispatchers.IO) { delay(1_000); session?.close(); app.deleteDatabase(account.dbName) }
     }
 
+    private var launchSynced = false
+
     fun scheduleBackgroundSync(id: String) {
         val account = prefs.account(id) ?: return
-        if (account.type == AccountType.DEMO) return
+        if (account.type == AccountType.DEMO) { SyncWorker.cancel(app, id); return }
         val s = prefs.accountPrefs(id).settings.value
-        SyncWorker.schedule(app, id, if (s.syncMode == SyncMode.BACKGROUND) s.syncIntervalMinutes else 0)
+        SyncWorker.schedule(app, id, if (s.syncMode == SyncMode.BACKGROUND) normalizeSyncIntervalMinutes(s.syncIntervalMinutes) else 0)
     }
 
-    fun syncAllIfStale() {
-        for (a in prefs.accounts.value) if (prefs.accountPrefs(a.id).settings.value.syncMode != SyncMode.MANUAL) session(a.id)?.sync?.syncIfStale()
+    fun syncOnAppStart(freshLaunch: Boolean = true) {
+        if (!freshLaunch && launchSynced) return
+        launchSynced = true
+        for (a in prefs.accounts.value) {
+            if (a.type == AccountType.DEMO) continue
+            when (prefs.accountPrefs(a.id).settings.value.syncMode) {
+                SyncMode.ON_START -> session(a.id)?.sync?.requestSync()
+                SyncMode.BACKGROUND -> session(a.id)?.sync?.syncIfStale()
+                SyncMode.MANUAL -> Unit
+            }
+        }
     }
 }
 
@@ -161,10 +172,10 @@ class MainActivity : ComponentActivity() {
         PerfMonitor.install(this)
         RefreshRate.apply(this, Graph.get().prefs.settings.value.maxRefreshRate)
         setContent { RunnelRoot(this, intent.getBooleanExtra(EXTRA_DEMO, false)) }
+        Graph.get().syncOnAppStart(freshLaunch = savedInstanceState == null)
         window.decorView.post { WebViewPool.prewarm(this) }
     }
 
-    override fun onStart() { super.onStart(); Graph.get().syncAllIfStale() }
     override fun onResume() { super.onResume(); PerfMonitor.setTracking(true) }
     override fun onPause() { PerfMonitor.setTracking(false); super.onPause() }
 

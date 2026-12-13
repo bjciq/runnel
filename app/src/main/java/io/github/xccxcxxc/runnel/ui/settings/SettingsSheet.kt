@@ -125,11 +125,11 @@ private fun AccountPage(id: String, onRemove: (String) -> Unit, open: (SettingsP
         if (a.isRemote) { RowDivider(); GroupedRow("服务器", value = a.apiBase, valueColor = colors.tertiaryLabel) }
     }
     if (!demo) {
-        GroupedSection("同步", footer = (if (local) "订阅源由这台设备自己抓取。" else "抓取订阅由服务器完成。") + "“启动时”：打开 App 时同步；“后台刷新”：另外按下面的间隔在后台同步（部分系统会限制后台）。") {
+        GroupedSection("同步", footer = (if (local) "订阅源由这台设备自己抓取。" else "抓取订阅由服务器完成。") + "“启动时”：仅在启动 App 时同步，绝不在后台自动刷新；“后台刷新”：启动时同步，并按所选间隔（1–6 小时）在后台定时同步（部分系统会限制后台）。") {
             PickerRow("同步", listOf(SyncMode.MANUAL to "手动", SyncMode.ON_START to "启动时", SyncMode.BACKGROUND to "后台刷新"), settings.syncMode) { m -> prefs.update { it.copy(syncMode = m) }; graph.scheduleBackgroundSync(id) }
             if (settings.syncMode == SyncMode.BACKGROUND) {
                 RowDivider()
-                PickerRow("后台同步间隔", listOf(30 to "30 分钟", 60 to "1 小时", 180 to "3 小时"), settings.syncIntervalMinutes) { m -> prefs.update { it.copy(syncIntervalMinutes = m) }; graph.scheduleBackgroundSync(id) }
+                PickerRow("后台同步间隔", SYNC_INTERVAL_OPTIONS.map { it to "${it / 60} 小时" }, normalizeSyncIntervalMinutes(settings.syncIntervalMinutes)) { m -> prefs.update { it.copy(syncIntervalMinutes = m) }; graph.scheduleBackgroundSync(id) }
             }
             RowDivider()
             PickerRow("保留已读文章", listOf(-1 to "一直保留", 0 to "不保留", 1 to "1 天", 2 to "2 天", 3 to "3 天", 7 to "1 周", 14 to "2 周", 30 to "1 个月"), settings.keepDays) { d -> prefs.update { it.copy(keepDays = d) } }

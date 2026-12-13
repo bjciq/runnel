@@ -52,6 +52,13 @@ data class Account(val id: String, val type: AccountType, val apiBase: String, v
 }
 
 val KEEP_DAYS_OPTIONS = listOf(-1, 0, 1, 2, 3, 7, 14, 30)
+val SYNC_INTERVAL_OPTIONS = listOf(60, 120, 180, 240, 300, 360)
+
+fun normalizeSyncIntervalMinutes(minutes: Int): Int = when {
+    minutes <= SYNC_INTERVAL_OPTIONS.first() -> SYNC_INTERVAL_OPTIONS.first()
+    minutes >= SYNC_INTERVAL_OPTIONS.last() -> SYNC_INTERVAL_OPTIONS.last()
+    else -> SYNC_INTERVAL_OPTIONS.minBy { kotlin.math.abs(it - minutes) }
+}
 
 @Immutable
 @Serializable
@@ -104,14 +111,24 @@ class AccountPrefs(private val sp: SharedPreferences) {
     var lastSyncAt: Long get() = sp.getLong("lastSyncAt", 0L); set(value) = sp.edit { putLong("lastSyncAt", value) }
     var lastSyncServerSec: Long get() = sp.getLong("lastSyncServerSec", 0L); set(value) = sp.edit { putLong("lastSyncServerSec", value) }
 
-    fun update(transform: (AccountSettings) -> AccountSettings) { val s = transform(_settings.value); write(sp, s); _settings.value = s }
+    fun update(transform: (AccountSettings) -> AccountSettings) {
+        val raw = transform(_settings.value)
+        val s = raw.copy(syncIntervalMinutes = normalizeSyncIntervalMinutes(raw.syncIntervalMinutes))
+        write(sp, s)
+        _settings.value = s
+    }
 
     companion object {
         fun fileName(id: String) = "acct_$id"
         fun write(sp: SharedPreferences, s: AccountSettings, commit: Boolean = false) = sp.edit(commit = commit) { putString(JSON_KEY, prefsJson.encodeToString(s)) }
 
         fun read(sp: SharedPreferences): AccountSettings {
-            sp.getString(JSON_KEY, null)?.let { runCatching { return prefsJson.decodeFromString<AccountSettings>(it) } }
+            sp.getString(JSON_KEY, null)?.let {
+                runCatching {
+                    val decoded = prefsJson.decodeFromString<AccountSettings>(it)
+                    return decoded.copy(syncIntervalMinutes = normalizeSyncIntervalMinutes(decoded.syncIntervalMinutes))
+                }
+            }
             val d = AccountSettings()
             fun <E : Enum<E>> mapOfEnum(key: String, values: Array<E>): Map<String, E> =
                 sp.getStringSet(key, null)?.mapNotNull { entry ->
@@ -120,7 +137,7 @@ class AccountPrefs(private val sp: SharedPreferences) {
                 }?.filter { it.first.isNotEmpty() }?.toMap().orEmpty()
             return AccountSettings(
                 syncMode = if (sp.contains("syncMode")) sp.enumOf("syncMode", d.syncMode) else if (sp.getInt("syncIntervalMinutes", d.syncIntervalMinutes) == 0) SyncMode.ON_START else SyncMode.BACKGROUND,
-                syncIntervalMinutes = sp.getInt("syncIntervalMinutes", d.syncIntervalMinutes).takeIf { it > 0 } ?: d.syncIntervalMinutes,
+                syncIntervalMinutes = normalizeSyncIntervalMinutes(sp.getInt("syncIntervalMinutes", d.syncIntervalMinutes).takeIf { it > 0 } ?: d.syncIntervalMinutes),
                 keepDays = sp.getInt("keepDays", d.keepDays).takeIf { it in KEEP_DAYS_OPTIONS } ?: d.keepDays,
                 sortSubs = sp.enumOf("sortSubs", d.sortSubs), readerView = sp.enumOf("readerView", d.readerView),
                 readerViewFeeds = sp.getStringSet("readerViewFeeds", null)?.toSet() ?: d.readerViewFeeds,

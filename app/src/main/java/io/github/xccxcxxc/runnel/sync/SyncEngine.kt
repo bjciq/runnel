@@ -6,7 +6,10 @@ import androidx.compose.runtime.Immutable
 import androidx.work.*
 import io.github.xccxcxxc.runnel.Graph
 import io.github.xccxcxxc.runnel.data.AccountPrefs
+import io.github.xccxcxxc.runnel.data.AccountType
+import io.github.xccxcxxc.runnel.data.SyncMode
 import io.github.xccxcxxc.runnel.data.db.*
+import io.github.xccxcxxc.runnel.data.normalizeSyncIntervalMinutes
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.*
@@ -146,22 +149,39 @@ class SyncEngine(
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val id = inputData.getString(KEY_ACCOUNT) ?: return Result.success()
-        val session = Graph.get().session(id) ?: return Result.success().also { cancel(applicationContext, id) }
+        val graph = Graph.get()
+        if (!shouldRunBackgroundSync(graph, id)) {
+            cancel(applicationContext, id)
+            return Result.success()
+        }
+        val session = graph.session(id) ?: return Result.success().also { cancel(applicationContext, id) }
         if (session.sync.sync().isFailure) return Result.retry()
         session.offlineImages.requestPrefetch().join(); return Result.success()
     }
 
     companion object {
-        private const val KEY_ACCOUNT = "account"; private const val LEGACY_NAME = "runnel-sync"
-        private fun name(accountId: String) = "runnel-sync-$accountId"
-        fun cancel(context: Context, accountId: String) = WorkManager.getInstance(context).cancelUniqueWork(name(accountId))
-        fun cancelLegacy(context: Context) = WorkManager.getInstance(context).cancelUniqueWork(LEGACY_NAME)
+        internal const val KEY_ACCOUNT = "account"; private const val LEGACY_NAME = "runnel-sync"
+        internal fun name(accountId: String) = "runnel-sync-$accountId"
+        private fun manager(context: Context): WorkManager? =
+            if (WorkManager.isInitialized()) WorkManager.getInstance(context) else runCatching { WorkManager.getInstance(context) }.getOrNull()
+
+        internal fun shouldRunBackgroundSync(graph: io.github.xccxcxxc.runnel.AppGraph, accountId: String): Boolean {
+            val account = graph.prefs.account(accountId) ?: return false
+            if (account.type == AccountType.DEMO) return false
+            return graph.prefs.accountPrefs(accountId).settings.value.syncMode == SyncMode.BACKGROUND
+        }
+
+        fun cancel(context: Context, accountId: String) { manager(context)?.cancelUniqueWork(name(accountId)) }
+        fun cancelLegacy(context: Context) { manager(context)?.cancelUniqueWork(LEGACY_NAME) }
 
         fun schedule(context: Context, accountId: String, intervalMinutes: Int) {
-            val wm = WorkManager.getInstance(context)
+            val wm = manager(context) ?: return
             if (intervalMinutes <= 0) { wm.cancelUniqueWork(name(accountId)); return }
-            val req = PeriodicWorkRequestBuilder<SyncWorker>(intervalMinutes.toLong().coerceAtLeast(15), TimeUnit.MINUTES)
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).setInputData(workDataOf(KEY_ACCOUNT to accountId)).build()
+            val minutes = normalizeSyncIntervalMinutes(intervalMinutes).toLong()
+            val req = PeriodicWorkRequestBuilder<SyncWorker>(minutes, TimeUnit.MINUTES)
+                .setInitialDelay(minutes, TimeUnit.MINUTES)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setInputData(workDataOf(KEY_ACCOUNT to accountId)).build()
             wm.enqueueUniquePeriodicWork(name(accountId), ExistingPeriodicWorkPolicy.UPDATE, req)
         }
     }
