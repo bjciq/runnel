@@ -75,12 +75,19 @@ class SyncEngine(
     private val _lastSyncAt = MutableStateFlow(prefs.lastSyncAt); val lastSyncAt: StateFlow<Long> = _lastSyncAt.asStateFlow()
     private val _dataVersion = MutableStateFlow(0L); val dataVersion: StateFlow<Long> = _dataVersion.asStateFlow()
     private var flushJob: Job? = null
+    private var iconJob: Job? = null
     val queuesActions: Boolean get() = backend.queuesActions
     val canManageFeeds: Boolean get() = backend.canManageFeeds
 
     fun requestSync() { scope.launch { sync() } }
     fun requestSyncAfterCurrent() { scope.launch { synchronized(syncLock) { activeSync }?.runCatching { await() }; sync() } }
     fun syncIfStale(maxAgeMs: Long = 10 * 60_000L) { if (System.currentTimeMillis() - prefs.lastSyncAt > maxAgeMs) requestSync() }
+    fun cancelIconFill() { iconJob?.cancel(); iconJob = null }
+
+    private fun launchIconFill() {
+        iconJob?.cancel()
+        iconJob = scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
+    }
 
     fun scheduleFlush() {
         if (!backend.queuesActions) return
@@ -105,7 +112,7 @@ class SyncEngine(
                     prefs.lastSyncAt = now; _lastSyncAt.value = now
                     if (added > 0) _dataVersion.value++
                     _state.value = SyncState.Idle
-                    if (backend.findsIcons) scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
+                    if (backend.findsIcons) launchIconFill()
                     afterSync()
                     Result.success(added)
                 } catch (e: Exception) {
@@ -125,17 +132,18 @@ class SyncEngine(
 
     suspend fun addFeed(input: String, folder: FolderRef?) {
         withContext(Dispatchers.IO) { backend.addFeed(input, folder) }
-        if (backend.queuesActions) requestSync() else if (backend.findsIcons) scope.launch(Dispatchers.IO) { runCatching { IconFinder(http).fillMissing(db) } }
+        if (backend.queuesActions) requestSync() else if (backend.findsIcons) launchIconFill()
     }
 
     suspend fun editFeed(feed: FeedEntity, title: String, folder: FolderRef?) = withContext(Dispatchers.IO) { backend.editFeed(feed, title, folder) }
     suspend fun unsubscribe(feed: FeedEntity) = withContext(Dispatchers.IO) { backend.unsubscribe(feed) }
 
     private suspend fun cleanup() {
-        val dao = db.articleDao()
+        val dao = db.rawArticleDao()
         val keepDays = prefs.settings.value.keepDays
-        if (keepDays >= 0) dao.deleteOldRead(System.currentTimeMillis() - keepDays * 24L * 3600_000L)
-        dao.deleteOrphanContent()
+        val removed = if (keepDays >= 0) dao.deleteOldRead(System.currentTimeMillis() - keepDays * 24L * 3600_000L) else 0
+        val orphans = dao.deleteOrphanContent()
+        if (removed > 0 || orphans > 0) db.notifyMutated()
     }
 
     companion object {
@@ -232,14 +240,22 @@ object Opml {
 
 class IconFinder(private val http: OkHttpClient) {
     suspend fun fillMissing(db: RunnelDatabase) = withContext(Dispatchers.IO) {
-        val dao = db.feedDao()
+        val dao = db.rawFeedDao()
         val todo = dao.allFeeds().filter { it.iconUrl.isNullOrBlank() && it.localIcon == null }.ifEmpty { return@withContext }
         val gate = Semaphore(4)
+        var changed = false
         coroutineScope {
             todo.map { feed ->
-                async { gate.withPermit { val site = feed.siteUrl ?: feed.feedUrl ?: return@withPermit; dao.setLocalIcon(feed.id, runCatching { find(site) }.getOrNull() ?: "") } }
+                async {
+                    gate.withPermit {
+                        val site = feed.siteUrl ?: feed.feedUrl ?: return@withPermit
+                        dao.setLocalIcon(feed.id, runCatching { find(site) }.getOrNull() ?: "")
+                        changed = true
+                    }
+                }
             }.awaitAll()
         }
+        if (changed) db.notifyMutated()
     }
 
     fun find(site: String): String? {
@@ -312,7 +328,7 @@ object DemoData {
 
     suspend fun addFresh(db: RunnelDatabase, n: Int): Int {
         val rnd = Random(System.nanoTime())
-        val feedEntities = db.feedDao().allFeeds().ifEmpty { return 0 }
+        val feedEntities = db.rawFeedDao().allFeeds().ifEmpty { return 0 }
         val now = System.currentTimeMillis()
         val pairs = (0 until n).map { article(rnd, now * 10 + it, feedEntities, now - it * 1000L, now) }
         db.inTransaction { db.articleDao().insertArticles(pairs.map { it.first }); db.articleDao().insertContents(pairs.map { it.second }) }

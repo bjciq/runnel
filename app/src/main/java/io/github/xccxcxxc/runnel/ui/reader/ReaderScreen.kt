@@ -456,8 +456,14 @@ object WebViewPool {
 
     private val pool = kotlin.collections.ArrayDeque<WebView>()
     private val parked = LinkedHashMap<String, WebView>()
+    private val active = LinkedHashSet<WebView>()
     private var idleQueued = false
+    private var everPrewarmed = false
+    private var backgrounded = false
+    private var timersPaused = false
     private val contentLoader = ArticleContentLoader { view -> (view as? ReaderWebView)?.let { it.paintedHtml = null; it.committedHtml = null } }
+
+    private fun anyWebView(): WebView? = active.firstOrNull() ?: parked.values.firstOrNull() ?: pool.firstOrNull()
 
     private data class ReadyRequest(val html: String, val onCommitted: (() -> Unit)?, val onPainted: (() -> Unit)?)
     private class ReaderWebView(context: Context) : WebView(context) {
@@ -466,6 +472,10 @@ object WebViewPool {
 
     internal fun isCommitted(view: WebView): Boolean = (view as? ReaderWebView)?.let { it.committedHtml != null && it.committedHtml == view.tag } == true
     internal fun isPainted(view: WebView): Boolean = (view as? ReaderWebView)?.let { it.paintedHtml != null && it.paintedHtml == view.tag } == true
+    internal fun isBackgroundedForTest(): Boolean = backgrounded
+    internal fun isTimersPausedForTest(): Boolean = timersPaused
+    internal fun pooledCountForTest(): Int = pool.size
+    internal fun parkedCountForTest(): Int = parked.size
 
     fun setArticleBackground(view: WebView, color: Int) {
         val r = view as? ReaderWebView; if (r != null && r.articleBackground == color) return
@@ -481,22 +491,75 @@ object WebViewPool {
     }
 
     fun prewarm(context: Context, count: Int = MAX_POOLED) {
-        if (idleQueued || pool.size >= count) return
+        everPrewarmed = true
+        if (backgrounded || idleQueued || pool.size >= count) return
         val app = context.applicationContext
         idleQueued = true
         Looper.myQueue().addIdleHandler {
+            if (backgrounded) { idleQueued = false; return@addIdleHandler false }
             if (pool.size < count) pool.addLast(create(app).apply { loadDataWithBaseURL("about:blank", BLANK_HTML, "text/html", "utf-8", null) })
             (pool.size < count).also { if (!it) idleQueued = false }
         }
     }
 
-    fun obtain(context: Context): WebView = (pool.removeFirstOrNull() ?: create(context.applicationContext)).also {
-        (it.context as MutableContextWrapper).baseContext = context; it.onResume()
-        if (pool.size < 3) prewarm(context, 3)
+    fun onAppBackground() {
+        if (backgrounded) return
+        backgrounded = true
+        active.forEach { it.evaluateJavascript(PAUSE_MEDIA, null); it.onPause() }
+        parked.values.forEach { it.onPause() }
+        pool.forEach { it.onPause() }
+        anyWebView()?.let { it.pauseTimers(); timersPaused = true }
     }
-    fun takeParked(id: String, context: Context): WebView? = parked.remove(id)?.also { (it.context as MutableContextWrapper).baseContext = context; it.onResume() }
+
+    fun onAppForeground(context: Context) {
+        if (!backgrounded) return
+        backgrounded = false
+        if (timersPaused) anyWebView()?.let { it.resumeTimers(); timersPaused = false }
+        active.forEach { it.onResume() }
+        if (everPrewarmed && pool.size < MAX_POOLED) prewarm(context, MAX_POOLED)
+    }
+
+    fun trimMemory() {
+        while (pool.isNotEmpty()) destroyView(pool.removeFirst())
+        if (parked.isNotEmpty()) {
+            val toDestroy = parked.values.toList()
+            parked.clear()
+            toDestroy.forEach(::destroyView)
+        }
+    }
+
+    private fun destroyView(view: WebView) {
+        contentLoader.cancel(view)
+        (view as? ReaderWebView)?.let { it.paintedHtml = null; it.committedHtml = null; it.readyRequest = null }
+        (view.webChromeClient as? FullscreenChrome)?.exit()
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.stopLoading()
+        view.setOnScrollChangeListener(null)
+        view.setOnLongClickListener(null)
+        view.destroy()
+    }
+
+    fun obtain(context: Context): WebView = (pool.removeFirstOrNull() ?: create(context.applicationContext)).also {
+        (it.context as MutableContextWrapper).baseContext = context
+        active += it
+        if (!backgrounded) {
+            if (timersPaused) { it.resumeTimers(); timersPaused = false }
+            it.onResume()
+            if (pool.size < 3) prewarm(context, 3)
+        } else it.onPause()
+    }
+
+    fun takeParked(id: String, context: Context): WebView? = parked.remove(id)?.also {
+        (it.context as MutableContextWrapper).baseContext = context
+        active += it
+        if (!backgrounded) {
+            if (timersPaused) { it.resumeTimers(); timersPaused = false }
+            it.onResume()
+        } else it.onPause()
+    }
 
     fun park(id: String, view: WebView) {
+        active.remove(view)
         contentLoader.cancel(view); (view as? ReaderWebView)?.readyRequest = null
         (view.webChromeClient as? FullscreenChrome)?.exit(); (view.parent as? ViewGroup)?.removeView(view)
         view.setOnScrollChangeListener(null); view.setOnLongClickListener(null); view.evaluateJavascript(PAUSE_MEDIA, null); view.onPause()
@@ -506,6 +569,7 @@ object WebViewPool {
     }
 
     fun recycle(view: WebView) {
+        active.remove(view)
         contentLoader.cancel(view)
         (view as? ReaderWebView)?.let { it.paintedHtml = null; it.committedHtml = null; it.readyRequest = null }
         view.onResume(); (view.webChromeClient as? FullscreenChrome)?.exit(); (view.parent as? ViewGroup)?.removeView(view)
@@ -514,6 +578,7 @@ object WebViewPool {
         (view.context as MutableContextWrapper).baseContext = view.context.applicationContext
         if (pool.size < MAX_POOLED) {
             if (hadDocument) { view.loadDataWithBaseURL("about:blank", BLANK_HTML, "text/html", "utf-8", null); view.clearHistory() }
+            if (backgrounded) view.onPause()
             pool.addLast(view)
         } else view.destroy()
     }

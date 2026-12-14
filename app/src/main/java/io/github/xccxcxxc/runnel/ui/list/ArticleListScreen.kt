@@ -490,7 +490,14 @@ fun PrefetchThumbnails(listState: LazyListState, rows: List<ListRow>, size: Dp, 
     LaunchedEffect(listState, rows, px) {
         val loader = SingletonImageLoader.get(context)
         val requested = HashSet<String>()
-        snapshotFlow { val v = listState.layoutInfo.visibleItemsInfo; (v.firstOrNull()?.index ?: 0) to (v.lastOrNull()?.index ?: 0) }.distinctUntilChanged().collect { (first, last) ->
+        var prevFirst = -1
+        snapshotFlow {
+            val v = listState.layoutInfo.visibleItemsInfo
+            Triple(v.firstOrNull()?.index ?: 0, v.lastOrNull()?.index ?: 0, listState.isScrollInProgress)
+        }.distinctUntilChanged().collectLatest { (first, last, scrolling) ->
+            val jump = if (prevFirst < 0) 0 else kotlin.math.abs(first - prevFirst)
+            prevFirst = first
+            if (scrolling && jump > 2) delay(120)
             for (i in (first - ahead / 2)..(last + ahead)) {
                 val url = (rows.getOrNull(i - 1) as? ListRow.Article)?.item?.thumbUrl ?: continue
                 if (requested.add(url)) loader.enqueue(ImageRequest.Builder(context).data(url).size(px).build())

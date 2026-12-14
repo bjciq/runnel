@@ -15,6 +15,7 @@ import org.jsoup.nodes.Entities
 import org.jsoup.parser.Parser
 import java.io.*
 import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.*
 
@@ -397,7 +398,10 @@ class ReaderImageCache(http: OkHttpClient, dir: File, maxBytes: Long = 500L * 10
         val resp = chain.proceed(chain.request())
         if (!resp.isSuccessful) resp else resp.newBuilder().removeHeader("Pragma").removeHeader("Expires").removeHeader("Vary").header("Cache-Control", "max-age=31536000").build()
     }.build()
+    val httpClient: OkHttpClient get() = client
+    private val permanentFailures = LinkedHashSet<String>()
 
+    internal enum class PrefetchOutcome { OK, PERMANENT_FAIL, NETWORK_FAIL }
     class Downloaded(val bytes: ByteArray, val mime: String?)
 
     fun fetch(url: String, headers: Map<String, String>): WebResourceResponse? {
@@ -411,12 +415,31 @@ class ReaderImageCache(http: OkHttpClient, dir: File, maxBytes: Long = 500L * 10
         )
     }
 
-    fun prefetch(url: String, referer: String?): Boolean {
-        val req = request(url, imageHeaders(referer)) ?: return true
+    internal fun prefetchWithOutcome(url: String, referer: String?): PrefetchOutcome {
+        if (synchronized(permanentFailures) { url in permanentFailures }) return PrefetchOutcome.PERMANENT_FAIL
+        val req = request(url, imageHeaders(referer)) ?: return PrefetchOutcome.PERMANENT_FAIL
         return try {
-            client.newCall(req).execute().use { if (it.isSuccessful && it.networkResponse != null) it.body.source().readAll(blackholeSink()) }
-            true
-        } catch (_: IOException) { false }
+            client.newCall(req).execute().use { resp ->
+                when {
+                    resp.isSuccessful -> {
+                        if (resp.networkResponse != null) resp.body.source().readAll(blackholeSink())
+                        PrefetchOutcome.OK
+                    }
+                    isPermanentHttpFailure(resp.code) -> {
+                        recordPermanentFailure(url)
+                        PrefetchOutcome.PERMANENT_FAIL
+                    }
+                    else -> PrefetchOutcome.NETWORK_FAIL
+                }
+            }
+        } catch (_: IOException) { PrefetchOutcome.NETWORK_FAIL }
+    }
+
+    fun prefetch(url: String, referer: String?): Boolean = prefetchWithOutcome(url, referer) != PrefetchOutcome.NETWORK_FAIL
+
+    private fun recordPermanentFailure(url: String) = synchronized(permanentFailures) {
+        permanentFailures.add(url)
+        if (permanentFailures.size > MAX_PERMANENT_FAILURES) permanentFailures.iterator().let { it.next(); it.remove() }
     }
 
     fun download(url: String, referer: String?): Downloaded? {
@@ -435,8 +458,11 @@ class ReaderImageCache(http: OkHttpClient, dir: File, maxBytes: Long = 500L * 10
     } catch (_: IllegalArgumentException) { null }
 
     companion object {
+        private const val MAX_PERMANENT_FAILURES = 2_000
         private const val IMAGE_ACCEPT = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         private val IMAGE_EXT = Regex("""\.(jpe?g|png|gif|webp|avif|svg|bmp|ico)$""", RegexOption.IGNORE_CASE)
+
+        internal fun isPermanentHttpFailure(code: Int): Boolean = code in 400..499 && code != 408 && code != 429
 
         fun isImageRequest(method: String, scheme: String?, path: String?, headers: Map<String, String>): Boolean {
             if (method != "GET" || (scheme != "http" && scheme != "https")) return false
@@ -461,22 +487,61 @@ class OfflineImages(private val db: RunnelDatabase, private val prefs: AccountPr
     }
 
     private suspend fun runOnce() {
-        val feeds = prefs.settings.value.offlineImageFeeds.ifEmpty { return }
-        val dao = db.articleDao()
-        val ids = feeds.toList().chunked(500).flatMap { dao.offlineCandidateIds(it) }
+        val feeds = prefs.settings.value.offlineImageFeeds
+        if (feeds.isEmpty()) {
+            if (prefs.offlinePrefetchedKeys().isNotEmpty()) prefs.setOfflinePrefetchedKeys(emptySet())
+            return
+        }
+        val dao = db.rawArticleDao()
+        val candidates = feeds.toList().chunked(500).flatMap { dao.offlineCandidates(it) }
+        val done = prefs.offlinePrefetchedKeys().toMutableSet()
+        val validKeys = HashSet<String>(candidates.size * 2).apply {
+            for (c in candidates) { add("${c.id}"); add("${c.id}f") }
+        }
+        var dirty = done.retainAll(validKeys)
         val imgCache = cache()
         val gate = Semaphore(4)
         val failures = AtomicInteger(0)
-        for (id in ids) {
-            if (failures.get() >= 8) return
-            val article = dao.readerArticle(id) ?: continue
-            val urls = (imageUrls(article.html, article.url) + imageUrls(article.fullHtml, article.url)).distinct()
-            if (urls.isEmpty()) continue
-            coroutineScope {
-                urls.map { url ->
-                    async { gate.withPermit { if (failures.get() < 8) if (imgCache.prefetch(url, article.url)) failures.set(0) else failures.incrementAndGet() } }
-                }.awaitAll()
+        var newlyDone = 0
+        try {
+            for (c in candidates) {
+                val neededKey = if (c.hasFull) "${c.id}f" else "${c.id}"
+                val baseDone = "${c.id}" in done
+                val fullDone = "${c.id}f" in done
+                if (fullDone || (!c.hasFull && baseDone)) continue
+                if (failures.get() >= 8) break
+                val article = dao.readerArticle(c.id) ?: continue
+                val urls = if (baseDone && c.hasFull) imageUrls(article.fullHtml, article.url)
+                else (imageUrls(article.html, article.url) + imageUrls(article.fullHtml, article.url)).distinct()
+                val hadNetworkFailure = AtomicBoolean(false)
+                if (urls.isNotEmpty()) {
+                    coroutineScope {
+                        urls.map { url ->
+                            async {
+                                gate.withPermit {
+                                    if (failures.get() >= 8) { hadNetworkFailure.set(true); return@withPermit }
+                                    when (imgCache.prefetchWithOutcome(url, article.url)) {
+                                        ReaderImageCache.PrefetchOutcome.OK -> failures.set(0)
+                                        ReaderImageCache.PrefetchOutcome.PERMANENT_FAIL -> Unit
+                                        ReaderImageCache.PrefetchOutcome.NETWORK_FAIL -> {
+                                            failures.incrementAndGet()
+                                            hadNetworkFailure.set(true)
+                                        }
+                                    }
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                }
+                if (!hadNetworkFailure.get() && failures.get() < 8) {
+                    if (c.hasFull) done.remove("${c.id}")
+                    done.add(neededKey)
+                    dirty = true
+                    if (++newlyDone % 20 == 0) { prefs.setOfflinePrefetchedKeys(done); dirty = false }
+                }
             }
+        } finally {
+            if (dirty) prefs.setOfflinePrefetchedKeys(done)
         }
     }
 

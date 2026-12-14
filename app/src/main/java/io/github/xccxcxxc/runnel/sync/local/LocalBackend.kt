@@ -1,5 +1,7 @@
 package io.github.xccxcxxc.runnel.sync.local
 
+import androidx.room.immediateTransaction
+import androidx.room.useWriterConnection
 import io.github.xccxcxxc.runnel.content.ArticleProcessor
 import io.github.xccxcxxc.runnel.data.db.*
 import io.github.xccxcxxc.runnel.sync.*
@@ -15,6 +17,7 @@ import java.net.URI
 import java.nio.charset.Charset
 import java.security.MessageDigest
 import java.time.*
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.*
 
@@ -294,17 +297,20 @@ object FeedDates {
 }
 
 class LocalBackend(private val db: RunnelDatabase, private val fetcher: FeedFetcher) : AccountBackend {
+    private class NotModifiedUpdate(val feedId: String, val state: LocalFeedState?, val now: Long)
+
     override suspend fun sync(progress: (SyncProgress) -> Unit): Int {
-        val feeds = db.feedDao().allFeeds().filter { !it.feedUrl.isNullOrBlank() }.ifEmpty { return 0 }
+        val feeds = db.rawFeedDao().allFeeds().filter { !it.feedUrl.isNullOrBlank() }.ifEmpty { return 0 }
         val states = db.localDao().states().associateBy { it.feedId }
         val done = AtomicInteger(0); val failed = AtomicInteger(0); val firstError = AtomicReference<String?>(null)
+        val notModified = Collections.synchronizedList(ArrayList<NotModifiedUpdate>())
         val gate = Semaphore(PARALLEL)
         progress(SyncProgress("更新订阅源", 0, feeds.size))
         val added = coroutineScope {
             feeds.map { feed ->
                 async {
                     gate.withPermit {
-                        val n = try { refresh(feed, states[feed.id]) } catch (e: Exception) {
+                        val n = try { refresh(feed, states[feed.id], notModified) } catch (e: Exception) {
                             if (e is CancellationException) throw e
                             failed.incrementAndGet()
                             val msg = e.message ?: e.javaClass.simpleName
@@ -319,19 +325,27 @@ class LocalBackend(private val db: RunnelDatabase, private val fetcher: FeedFetc
                 }
             }.awaitAll().sum()
         }
+        if (notModified.isNotEmpty()) {
+            db.useWriterConnection { conn ->
+                conn.immediateTransaction {
+                    val localDao = db.localDao()
+                    for (u in notModified) {
+                        if (u.state != null) localDao.touchSeen(u.feedId, u.state.seenStamp, u.now)
+                        localDao.upsertState(LocalFeedState(u.feedId, u.state?.etag, u.state?.lastModified, u.now, u.now, null))
+                    }
+                }
+            }
+        }
         db.localDao().pruneSeen(SEEN_MARGIN_MS)
         if (failed.get() == feeds.size) throw IOException(firstError.get() ?: "订阅源都没有更新成功")
         return added
     }
 
-    private suspend fun refresh(feed: FeedEntity, state: LocalFeedState?): Int {
+    private suspend fun refresh(feed: FeedEntity, state: LocalFeedState?, notModified: MutableList<NotModifiedUpdate>): Int {
         val now = System.currentTimeMillis()
         return when (val r = fetcher.fetch(feed.feedUrl!!, state?.etag, state?.lastModified)) {
             FetchResult.NotModified -> {
-                db.inTransaction {
-                    if (state != null) db.localDao().touchSeen(feed.id, state.seenStamp, now)
-                    db.localDao().upsertState(LocalFeedState(feed.id, state?.etag, state?.lastModified, now, now, null))
-                }
+                notModified.add(NotModifiedUpdate(feed.id, state, now))
                 0
             }
             is FetchResult.Ok -> store(feed, r, now)
@@ -359,10 +373,10 @@ class LocalBackend(private val db: RunnelDatabase, private val fetcher: FeedFetc
     override suspend fun addFeed(input: String, folder: FolderRef?) {
         val (feedUrl, result) = fetcher.discover(normalizeUrl(input))
         val id = feedId(feedUrl)
-        if (db.feedDao().feed(id) != null) throw FeedException("已经订阅了这个订阅源")
+        if (db.rawFeedDao().feed(id) != null) throw FeedException("已经订阅了这个订阅源")
         val feed = FeedEntity(
             id = id, title = ArticleProcessor.cleanTitle(result.feed.title).ifBlank { runCatching { URI(feedUrl).host }.getOrNull() ?: feedUrl },
-            folderId = folder?.id, siteUrl = result.feed.siteUrl, feedUrl = feedUrl, iconUrl = null, sortIndex = db.feedDao().nextFeedIndex(),
+            folderId = folder?.id, siteUrl = result.feed.siteUrl, feedUrl = feedUrl, iconUrl = null, sortIndex = db.rawFeedDao().nextFeedIndex(),
         )
         db.inTransaction { if (folder != null) db.ensureFolder(folder); db.feedDao().insertFeeds(listOf(feed)) }
         store(feed, result, System.currentTimeMillis())

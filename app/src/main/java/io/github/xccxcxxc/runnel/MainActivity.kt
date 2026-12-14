@@ -1,7 +1,10 @@
 package io.github.xccxcxxc.runnel
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.*
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -15,7 +18,6 @@ import androidx.compose.ui.semantics.*
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.*
-import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import io.github.xccxcxxc.runnel.content.*
@@ -36,7 +38,6 @@ import io.github.xccxcxxc.runnel.ui.theme.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import okhttp3.OkHttpClient
-import okio.Path.Companion.toOkioPath
 import java.util.concurrent.TimeUnit
 
 const val BROWSER_UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36"
@@ -49,13 +50,21 @@ class RunnelApp : Application() {
         val graph = Graph.get()
         SingletonImageLoader.setSafe { ctx ->
             ImageLoader.Builder(ctx)
-                .components { add(OkHttpNetworkFetcherFactory(callFactory = { graph.http })) }
+                .components { add(OkHttpNetworkFetcherFactory(callFactory = { graph.readerImages.httpClient })) }
                 .memoryCache { MemoryCache.Builder().maxSizePercent(ctx, 0.25).build() }
-                .diskCache { DiskCache.Builder().directory(ctx.cacheDir.resolve("images").toOkioPath()).maxSizeBytes(256L * 1024 * 1024).build() }
+                .diskCache(null)
                 .build()
         }
         SyncWorker.cancelLegacy(this)
         graph.prefs.accounts.value.forEach { graph.scheduleBackgroundSync(it.id) }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            if (Looper.myLooper() == Looper.getMainLooper()) WebViewPool.trimMemory()
+            else Handler(Looper.getMainLooper()).post { WebViewPool.trimMemory() }
+        }
     }
 }
 
@@ -145,6 +154,11 @@ class AppGraph(val app: Application) {
         SyncWorker.schedule(app, id, if (s.syncMode == SyncMode.BACKGROUND) normalizeSyncIntervalMinutes(s.syncIntervalMinutes) else 0)
     }
 
+    fun onAppBackground() {
+        val activeSessions = synchronized(sessions) { sessions.values.toList() }
+        activeSessions.forEach { it.sync.cancelIconFill() }
+    }
+
     fun syncOnAppStart(freshLaunch: Boolean = true) {
         if (!freshLaunch && launchSynced) return
         launchSynced = true
@@ -176,8 +190,10 @@ class MainActivity : ComponentActivity() {
         window.decorView.post { WebViewPool.prewarm(this) }
     }
 
+    override fun onStart() { super.onStart(); WebViewPool.onAppForeground(this) }
     override fun onResume() { super.onResume(); PerfMonitor.setTracking(true) }
     override fun onPause() { PerfMonitor.setTracking(false); super.onPause() }
+    override fun onStop() { WebViewPool.onAppBackground(); Graph.get().onAppBackground(); super.onStop() }
 
     companion object { const val EXTRA_DEMO = "runnel.demo" }
 }

@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.*
 import coil3.compose.*
+import coil3.network.HttpException
 import coil3.request.ImageRequest
 import io.github.xccxcxxc.runnel.data.FilterMode
 import io.github.xccxcxxc.runnel.perf.PerfMonitor
@@ -278,10 +279,31 @@ private fun faviconOf(site: String?): String? = site?.takeIf(String::isNotBlank)
 
 internal fun initialOf(title: String): String = title.trim().let { if (it.isEmpty()) "" else String(Character.toChars(it.codePointAt(0))).uppercase() }
 
+internal object FeedIconFailures {
+    private const val MAX_ENTRIES = 512
+    private val failed = LinkedHashSet<String>()
+
+    fun isFailed(url: String): Boolean = synchronized(failed) { url in failed }
+
+    fun isPermanent(throwable: Throwable): Boolean =
+        throwable is HttpException && throwable.response.code in 400..499 && throwable.response.code != 408 && throwable.response.code != 429
+
+    fun recordIfPermanent(url: String, throwable: Throwable): Boolean {
+        if (!isPermanent(throwable)) return false
+        synchronized(failed) {
+            failed.add(url)
+            if (failed.size > MAX_ENTRIES) failed.iterator().let { it.next(); it.remove() }
+        }
+        return true
+    }
+
+    fun clear() = synchronized(failed) { failed.clear() }
+}
+
 @Composable
 fun FeedIcon(title: String, url: String?, size: Dp = 16.dp, site: String? = null, modifier: Modifier = Modifier) {
     val colors = Runnel.colors
-    val candidates = remember(url, site) { listOfNotNull(url?.takeIf(String::isNotBlank), faviconOf(site)).distinct() }
+    val candidates = remember(url, site) { listOfNotNull(url?.takeIf(String::isNotBlank), faviconOf(site)).distinct().filterNot(FeedIconFailures::isFailed) }
     var index by remember(candidates) { mutableIntStateOf(0) }
     val gray = LocalGrayIcons.current
     Box(modifier.size(size).clip(RoundedCornerShape(size / 4.5f)).background(colors.highlight), contentAlignment = Alignment.Center) {
@@ -290,7 +312,12 @@ fun FeedIcon(title: String, url: String?, size: Dp = 16.dp, site: String? = null
         candidates.getOrNull(index)?.let { current ->
             val px = with(LocalDensity.current) { size.roundToPx() }
             val ctx = LocalPlatformContext.current
-            AsyncImage(remember(current, px) { ImageRequest.Builder(ctx).data(current).size(px * 2).build() }, contentDescription = null, contentScale = ContentScale.Crop, colorFilter = if (gray) GrayColorFilter else null, onError = { index++ }, modifier = Modifier.fillMaxSize().background(colors.background))
+            AsyncImage(
+                remember(current, px) { ImageRequest.Builder(ctx).data(current).size(px * 2).build() },
+                contentDescription = null, contentScale = ContentScale.Crop, colorFilter = if (gray) GrayColorFilter else null,
+                onError = { err -> FeedIconFailures.recordIfPermanent(current, err.result.throwable); index++ },
+                modifier = Modifier.fillMaxSize().background(colors.background),
+            )
         }
     }
 }
