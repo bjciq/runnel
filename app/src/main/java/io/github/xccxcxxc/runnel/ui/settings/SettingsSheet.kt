@@ -20,7 +20,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import io.github.xccxcxxc.runnel.*
 import io.github.xccxcxxc.runnel.R
 import io.github.xccxcxxc.runnel.data.*
@@ -104,7 +107,7 @@ private fun AccountPage(id: String, onRemove: (String) -> Unit, open: (SettingsP
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/x-opml")) { uri ->
         if (uri != null) scope.launch {
-            val ok = withContext(Dispatchers.IO) { runCatching { val xml = Opml.build(a.displayName, session.db.feedDao().allFolders(), session.db.feedDao().allFeeds()); context.contentResolver.openOutputStream(uri)?.use { it.write(xml.toByteArray()) } ?: error("无法写入文件") }.isSuccess }
+            val ok = withContext(Dispatchers.IO) { runCatching { val xml = Opml.build(a.displayName, session.db.rawFeedDao().allFolders(), session.db.rawFeedDao().allFeeds()); context.contentResolver.openOutputStream(uri)?.use { it.write(xml.toByteArray()) } ?: error("无法写入文件") }.isSuccess }
             toast(if (ok) "已导出订阅" else "导出失败")
         }
     }
@@ -171,7 +174,7 @@ private fun FeedChecklist(
 ) {
     val session = Graph.get().session(id) ?: return
     val settings by session.prefs.settings.collectAsStateWithLifecycle()
-    val feeds by produceState(emptyList<FeedEntity>()) { value = withContext(Dispatchers.IO) { session.db.feedDao().allFeeds() }.sortedBy { it.title.lowercase() } }
+    val feeds by produceState(emptyList<FeedEntity>()) { value = withContext(Dispatchers.IO) { session.db.rawFeedDao().allFeeds() }.sortedBy { it.title.lowercase() } }
     topExtra?.invoke()
     DividedSection(
         null, bulkFooter,
@@ -201,7 +204,12 @@ private fun ReaderViewPage(id: String) = FeedChecklist(
 @Composable
 private fun OfflineImagesPage(id: String) {
     val graph = Graph.get()
-    val used by produceState(0L) { while (true) { value = withContext(Dispatchers.IO) { graph.readerImages.usedBytes() }; delay(2_000) } }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val used by produceState(0L, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) { value = withContext(Dispatchers.IO) { graph.readerImages.usedBytes() }; delay(2_000) }
+        }
+    }
     val mb = { b: Long -> "%.0f MB".format(Locale.US, b / 1024.0 / 1024.0) }
     FeedChecklist(
         id = id,
@@ -301,8 +309,13 @@ private fun PerformancePage() {
         { SwitchRow("使用最高刷新率", settings.maxRefreshRate) { v -> prefs.updateSettings { it.copy(maxRefreshRate = v) } } },
         { SwitchRow("列表提前预加载", settings.listPrefetch) { v -> prefs.updateSettings { it.copy(listPrefetch = v) } } },
     )
+    val lifecycleOwner = LocalLifecycleOwner.current
     var tick by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) { while (true) { delay(1000); tick++ } }
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) { delay(1000); tick++ }
+        }
+    }
     val stats = remember(tick) { PerfMonitor.snapshot() }
     GroupedSection("帧统计", footer = "统计本次启动以来的帧（JankStats）。反馈卡顿时，先点“重新统计”，操作一段时间后把这里的数字截图发给开发者。") {
         GroupedRow("总帧数", value = stats.total.toString()); RowDivider()

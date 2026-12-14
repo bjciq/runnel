@@ -173,7 +173,7 @@ class GReaderBackend(
             subsJob.await()
             Triple(unreadJob.await(), starredJob.await(), recentJob.await())
         }
-        val local = db.articleDao().allIds().toHashSet()
+        val local = db.rawArticleDao().allIds().toHashSet()
         val wanted = LinkedHashSet<Long>(unread.size.coerceAtMost(MAX_UNREAD_FETCH) + starred.size + recent.size).apply {
             addAll(unread.take(MAX_UNREAD_FETCH)); addAll(starred); addAll(recent)
         }
@@ -205,7 +205,10 @@ class GReaderBackend(
 
     private suspend fun syncSubscriptions(api: GReaderApi) {
         val subs = api.subscriptions()
-        val knownIcons = db.feedDao().allFeeds().associate { it.id to it.localIcon }
+        val dao = db.rawFeedDao()
+        val existingFolders = dao.allFolders()
+        val existingFeeds = dao.allFeeds()
+        val knownIcons = existingFeeds.associate { it.id to it.localIcon }
         val folders = LinkedHashMap<String, FolderEntity>()
         val feeds = subs.mapIndexed { index, s ->
             val cat = s.categories.firstOrNull { it.id.contains("/label/") }
@@ -216,17 +219,20 @@ class GReaderBackend(
                 iconUrl = rebaseIcon(s.iconUrl, account.apiBase), sortIndex = index, localIcon = knownIcons[s.id],
             )
         }
-        val dao = db.feedDao()
+        val foldersList = folders.values.toList()
+        if (existingFolders.size == foldersList.size && existingFeeds.size == feeds.size &&
+            existingFolders.toSet() == foldersList.toSet() && existingFeeds.toSet() == feeds.toSet()
+        ) return
         db.inTransaction {
-            dao.upsertFolders(folders.values.toList()); dao.upsertFeeds(feeds)
+            dao.upsertFolders(foldersList); dao.upsertFeeds(feeds)
             dao.deleteFoldersExcept(folders.keys.toList()); dao.deleteFeedsExcept(feeds.map { it.id })
-            db.articleDao().deleteOrphans()
+            db.rawArticleDao().deleteOrphans()
         }
     }
 
     internal suspend fun downloadArticles(api: GReaderApi, ids: List<Long>, progress: (SyncProgress) -> Unit): Int {
         if (ids.isEmpty()) return 0
-        val articleDao = db.articleDao()
+        val articleDao = db.rawArticleDao()
         val total = ids.size
         val done = AtomicInteger(0); val added = AtomicInteger(0)
         val netGate = Semaphore(PARALLEL); val inFlightGate = Semaphore(PARALLEL * 2); val dbMutex = Mutex()
@@ -259,8 +265,14 @@ class GReaderBackend(
     }
 
     private suspend fun reconcileFlags(unread: List<Long>, starred: List<Long>, unreadComplete: Boolean) {
-        val dao = db.articleDao()
+        val dao = db.rawArticleDao()
         val unreadSet = unread.toHashSet(); val starredSet = starred.toHashSet()
+        val prePending = db.pendingDao().pendingArticleIds().toHashSet()
+        val preFlags = dao.allFlags()
+        val needsWrite = preFlags.any { f ->
+            f.id !in prePending && ((unreadComplete && (f.id !in unreadSet) != f.isRead) || (f.id in starredSet) != f.isStarred)
+        }
+        if (!needsWrite) return
         val toRead = ArrayList<Long>(); val toUnread = ArrayList<Long>(); val toStar = ArrayList<Long>(); val toUnstar = ArrayList<Long>()
         db.inTransaction {
             val pending = db.pendingDao().pendingArticleIds().toHashSet()

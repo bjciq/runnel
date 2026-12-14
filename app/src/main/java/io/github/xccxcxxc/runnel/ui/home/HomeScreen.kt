@@ -54,7 +54,7 @@ class HomeState(session: AccountSession, scope: CoroutineScope) {
             looseFeeds = ordered.loose.map(::toRow), loaded = true, feedsFirst = ordered.feedsFirst,
             orderedFeedIds = ordered.orderedFeeds.map { it.id }, orderedFolderIds = ordered.orderedFolders.map { it.id },
         )
-    }.stateIn(scope, SharingStarted.Eagerly, HomeModel(FilterMode.UNREAD, SortSubs.FOLDERS_FIRST, 0, emptyList(), emptyList(), loaded = false))
+    }.flowOn(Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, HomeModel(FilterMode.UNREAD, SortSubs.FOLDERS_FIRST, 0, emptyList(), emptyList(), loaded = false))
 }
 
 @Composable
@@ -185,7 +185,7 @@ class AccountsState(graph: AppGraph, scope: CoroutineScope) {
         if (list.isEmpty()) return@flatMapLatest flowOf(emptyList())
         val perAccount = list.mapNotNull { a ->
             val s = graph.session(a.id) ?: return@mapNotNull null
-            combine(s.db.articleDao().observeUnreadTotal(), s.sync.state, s.account) { unread, sync, account -> AccountRow(account, unread, (sync as? SyncState.Running)?.progress) }
+            combine(s.db.rawArticleDao().observeUnreadTotal(), s.sync.state, s.account) { unread, sync, account -> AccountRow(account, unread, (sync as? SyncState.Running)?.progress) }
         }
         combine(perAccount) { it.toList() }
     }.stateIn(scope, SharingStarted.Eagerly, graph.accounts.value.map { AccountRow(it, 0, null) })
@@ -270,7 +270,7 @@ fun AddFeedSheet(onDone: () -> Unit) {
 fun EditFeedSheet(feedId: String, onDone: () -> Unit) {
     val session = LocalAccount.current; val colors = Runnel.colors; val scope = rememberCoroutineScope(); val focusManager = LocalFocusManager.current
     val folders by session.repo.folders.collectAsStateWithLifecycle(emptyList())
-    val loaded by produceState<Pair<FeedEntity, LocalFeedState?>?>(null, feedId) { value = withContext(Dispatchers.IO) { session.db.feedDao().feed(feedId)?.let { it to session.db.localDao().state(feedId) } } }
+    val loaded by produceState<Pair<FeedEntity, LocalFeedState?>?>(null, feedId) { value = withContext(Dispatchers.IO) { session.db.rawFeedDao().feed(feedId)?.let { it to session.db.localDao().state(feedId) } } }
     var title by remember { mutableStateOf("") }; var folder by remember { mutableStateOf<FolderRef?>(null) }
     var busy by remember { mutableStateOf(false) }; var error by remember { mutableStateOf<String?>(null) }; var confirmUnsubscribe by remember { mutableStateOf(false) }
     val feed = loaded?.first

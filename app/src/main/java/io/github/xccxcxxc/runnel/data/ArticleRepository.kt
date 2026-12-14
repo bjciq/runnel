@@ -111,6 +111,11 @@ class AccountPrefs(private val sp: SharedPreferences) {
     var lastSyncAt: Long get() = sp.getLong("lastSyncAt", 0L); set(value) = sp.edit { putLong("lastSyncAt", value) }
     var lastSyncServerSec: Long get() = sp.getLong("lastSyncServerSec", 0L); set(value) = sp.edit { putLong("lastSyncServerSec", value) }
 
+    fun offlinePrefetchedKeys(): Set<String> = sp.getStringSet(OFFLINE_DONE_KEY, null)?.toSet().orEmpty()
+    fun setOfflinePrefetchedKeys(keys: Set<String>) = sp.edit {
+        if (keys.isEmpty()) remove(OFFLINE_DONE_KEY) else putStringSet(OFFLINE_DONE_KEY, HashSet(keys))
+    }
+
     fun update(transform: (AccountSettings) -> AccountSettings) {
         val raw = transform(_settings.value)
         val s = raw.copy(syncIntervalMinutes = normalizeSyncIntervalMinutes(raw.syncIntervalMinutes))
@@ -119,6 +124,7 @@ class AccountPrefs(private val sp: SharedPreferences) {
     }
 
     companion object {
+        private const val OFFLINE_DONE_KEY = "offlineDone"
         fun fileName(id: String) = "acct_$id"
         fun write(sp: SharedPreferences, s: AccountSettings, commit: Boolean = false) = sp.edit(commit = commit) { putString(JSON_KEY, prefsJson.encodeToString(s)) }
 

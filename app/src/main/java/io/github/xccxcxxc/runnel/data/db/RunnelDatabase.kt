@@ -60,6 +60,7 @@ data class ReaderArticle(
 
 data class FeedCount(val feedId: String, val cnt: Int)
 data class ArticleFlags(val id: Long, val isRead: Boolean, val isStarred: Boolean)
+data class OfflineCandidate(val id: Long, val hasFull: Boolean)
 
 @Dao
 interface FeedDao {
@@ -95,6 +96,7 @@ interface ArticleDao {
     @Query("SELECT a.id, a.feedId, COALESCE(f.title, '') AS feedTitle, a.title, a.author, a.url, a.publishedAt, a.readingMinutes, a.isRead, a.isStarred, c.html, c.fullHtml FROM articles a LEFT JOIN feeds f ON f.id = a.feedId LEFT JOIN article_content c ON c.articleId = a.id WHERE a.id = :id")
     suspend fun readerArticle(id: Long): ReaderArticle?
     @Query("SELECT id FROM articles WHERE feedId IN (:feedIds) AND (isRead = 0 OR isStarred = 1) ORDER BY publishedAt DESC") suspend fun offlineCandidateIds(feedIds: List<String>): List<Long>
+    @Query("SELECT a.id, CASE WHEN c.fullHtml IS NOT NULL THEN 1 ELSE 0 END AS hasFull FROM articles a LEFT JOIN article_content c ON c.articleId = a.id WHERE a.feedId IN (:feedIds) AND (a.isRead = 0 OR a.isStarred = 1) ORDER BY a.publishedAt DESC") suspend fun offlineCandidates(feedIds: List<String>): List<OfflineCandidate>
     @Query("SELECT id, isRead, isStarred FROM articles WHERE id = :id") fun observeFlags(id: Long): Flow<ArticleFlags?>
     @Query("SELECT isRead FROM articles WHERE id = :id") suspend fun isRead(id: Long): Boolean?
     @Query("SELECT id, isRead, isStarred FROM articles") suspend fun allFlags(): List<ArticleFlags>
@@ -148,6 +150,7 @@ abstract class RunnelDatabase : RoomDatabase() {
     abstract fun pendingDao(): PendingDao
     abstract fun localDao(): LocalDao
     @Volatile var onMutated: () -> Unit = {}
+    internal fun notifyMutated() = onMutated()
 
     companion object {
         val MIGRATION_3_4 = object : Migration(3, 4) {
