@@ -130,15 +130,37 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
           FINAL_APK: ${{ steps.build.outputs.final_apk }}
           VERSION: ${{ steps.meta.outputs.version }}
           IS_OFFICIAL: ${{ steps.meta.outputs.is_official }}
           LAST_TAG: ${{ steps.meta.outputs.last_tag }}
         run: |
-          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
-            echo "Telegram secrets not configured, skipping notification."
+          set -euo pipefail
+          missing=()
+          for k in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TG_API_ID TG_API_HASH; do
+            [ -n "${!k:-}" ] || missing+=("$k")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::warning::Skipping Telegram delivery: missing secrets (${missing[*]})"
             exit 0
           fi
+
+          TG_PYTHON=""
+          for candidate in "/data/home/.tg-bot/.venv/bin/python" "/data/home/minig-cache/tg-venv/bin/python"; do
+            if [ -x "$candidate" ] && "$candidate" -c "import telethon" >/dev/null 2>&1; then
+              TG_PYTHON="$candidate"
+              break
+            fi
+          done
+          if [ -z "$TG_PYTHON" ]; then
+            TG_VENV="${RUNNER_TEMP:-/tmp}/tg-venv"
+            python3 -m venv "$TG_VENV"
+            "$TG_VENV/bin/pip" install --quiet --no-cache-dir telethon cryptg || "$TG_VENV/bin/pip" install --quiet --no-cache-dir telethon
+            TG_PYTHON="$TG_VENV/bin/python"
+          fi
+
           SHORT_SHA=$(git rev-parse --short HEAD)
           if [ -n "$LAST_TAG" ] && git rev-parse -q --verify "$LAST_TAG" >/dev/null; then
             CHANGES=$(git log --no-merges -n 6 "${LAST_TAG}..HEAD" --pretty=format:'- %s')
@@ -152,10 +174,4 @@ jobs:
           fi
           CAPTION=$(printf 'Runnel %s (%s)\n\n%s\n\n下载: %s' "$VERSION" "$SHORT_SHA" "$CHANGES" "$RELEASE_URL")
           CAPTION="${CAPTION:0:1000}"
-          curl -fSs -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
-            --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
-            -F "document=@${FINAL_APK}" \
-            --form-string "caption=${CAPTION}" \
-            -o /tmp/tg_resp.json
-          grep -q '"ok":true' /tmp/tg_resp.json || { echo "Telegram sendDocument failed"; exit 1; }
-          echo "APK sent to Telegram successfully."
+          "$TG_PYTHON" .github/scripts/send-telegram.py "$FINAL_APK" --caption "$CAPTION"
