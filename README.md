@@ -18,7 +18,7 @@ APK 在 `app/build/outputs/apk/release/`。没有服务器时可以在登录页�
 文档：`docs/SPEC.md`（规格与性能指标）、`docs/DEVICE.md`（真机性能测试）。
 
 ## 许可证
-GPL-3.0，全文见 `LICENSE`。使用的第三方开源项目（Apache-2.0 / MIT，均与 GPL-3.0 兼容）及其许可证全文，在 App 的 设置 → 关于 → 开源许可 里。
+GPL-3.0，全文见 `LICENSE`。使用的第三方开源项目（Apache-2.0 / MIT，均与 GPL-3.0 兼容）及其许可证全文，在 App 的 设置 → 开源许可 里。
 
 ## 名称与商标
 “Runnel”名称和 App 图标不随 GPL-3.0 授权。分发修改版请换一个名字和图标。
