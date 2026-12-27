@@ -146,6 +146,7 @@ class AppGraph(val app: Application) {
     }
 
     private var launchSynced = false
+    private var inBackground = false
 
     fun scheduleBackgroundSync(id: String) {
         val account = prefs.account(id) ?: return
@@ -155,13 +156,27 @@ class AppGraph(val app: Application) {
     }
 
     fun onAppBackground() {
+        inBackground = true
         val activeSessions = synchronized(sessions) { sessions.values.toList() }
         activeSessions.forEach { it.sync.cancelIconFill() }
+    }
+
+    fun onAppForeground(cooldownMs: Long = SyncEngine.FOREGROUND_SYNC_COOLDOWN_MS) {
+        if (!inBackground) return
+        inBackground = false
+        for (a in prefs.accounts.value) {
+            if (a.type == AccountType.DEMO) continue
+            when (prefs.accountPrefs(a.id).settings.value.syncMode) {
+                SyncMode.ON_START, SyncMode.BACKGROUND -> session(a.id)?.sync?.syncIfStale(cooldownMs)
+                SyncMode.MANUAL -> Unit
+            }
+        }
     }
 
     fun syncOnAppStart(freshLaunch: Boolean = true) {
         if (!freshLaunch && launchSynced) return
         launchSynced = true
+        inBackground = false
         for (a in prefs.accounts.value) {
             if (a.type == AccountType.DEMO) continue
             when (prefs.accountPrefs(a.id).settings.value.syncMode) {
@@ -190,7 +205,7 @@ class MainActivity : ComponentActivity() {
         window.decorView.post { WebViewPool.prewarm(this) }
     }
 
-    override fun onStart() { super.onStart(); WebViewPool.onAppForeground(this) }
+    override fun onStart() { super.onStart(); WebViewPool.onAppForeground(this); Graph.get().onAppForeground() }
     override fun onResume() { super.onResume(); PerfMonitor.setTracking(true) }
     override fun onPause() { PerfMonitor.setTracking(false); super.onPause() }
     override fun onStop() { WebViewPool.onAppBackground(); Graph.get().onAppBackground(); super.onStop() }

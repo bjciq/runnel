@@ -81,7 +81,7 @@ class SyncEngine(
 
     fun requestSync() { scope.launch { sync() } }
     fun requestSyncAfterCurrent() { scope.launch { synchronized(syncLock) { activeSync }?.runCatching { await() }; sync() } }
-    fun syncIfStale(maxAgeMs: Long = 10 * 60_000L) { if (System.currentTimeMillis() - prefs.lastSyncAt > maxAgeMs) requestSync() }
+    fun syncIfStale(maxAgeMs: Long = FOREGROUND_SYNC_COOLDOWN_MS) { if (System.currentTimeMillis() - prefs.lastSyncAt >= maxAgeMs) requestSync() }
     fun cancelIconFill() { iconJob?.cancel(); iconJob = null }
 
     private fun launchIconFill() {
@@ -149,6 +149,7 @@ class SyncEngine(
     companion object {
         private const val TAG = "RunnelSync"
         const val SQL_CHUNK = 500
+        const val FOREGROUND_SYNC_COOLDOWN_MS = 60 * 60_000L
         internal fun mergeProgress(prev: SyncProgress?, next: SyncProgress): SyncProgress =
             if (prev != null && prev.message == next.message && prev.total == next.total && next.total > 0 && next.current < prev.current) prev else next
     }

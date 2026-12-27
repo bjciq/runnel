@@ -19,6 +19,7 @@ import io.github.xccxcxxc.runnel.data.SYNC_INTERVAL_OPTIONS
 import io.github.xccxcxxc.runnel.data.Settings
 import io.github.xccxcxxc.runnel.data.SyncMode
 import io.github.xccxcxxc.runnel.data.normalizeSyncIntervalMinutes
+import io.github.xccxcxxc.runnel.sync.SyncEngine
 import io.github.xccxcxxc.runnel.sync.SyncWorker
 import io.github.xccxcxxc.runnel.ui.settings.SettingsSheet
 import io.github.xccxcxxc.runnel.ui.theme.RunnelTheme
@@ -38,7 +39,7 @@ import org.robolectric.annotation.SQLiteMode
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** 自动刷新策略与后台刷新间隔（1–6 小时）：启动时模式禁止一切后台调度，仅启动触发一次。 */
+/** 自动刷新策略与后台刷新间隔（1–6 小时）：打开时模式禁止后台定时调度，支持启动同步与切回前台 1 小时冷却同步。 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
@@ -116,7 +117,7 @@ class SyncScheduleTest {
         assertEquals(WorkInfo.State.ENQUEUED, fiveHours.state)
         assertEquals(TimeUnit.HOURS.toMillis(5), fiveHours.periodicityInfo?.repeatIntervalMillis)
 
-        // 切到“启动时”：彻底取消后台周期任务，且 Worker 守卫拒绝执行
+        // 切到“打开时”：彻底取消后台周期任务，且 Worker 守卫拒绝执行
         session.prefs.update { it.copy(syncMode = SyncMode.ON_START) }
         graph.scheduleBackgroundSync(account.id)
         assertTrue(workInfos(account.id).all { it.state == WorkInfo.State.CANCELLED })
@@ -147,7 +148,7 @@ class SyncScheduleTest {
         graph.scheduleBackgroundSync(onStartAcc.id)
         graph.scheduleBackgroundSync(manualAcc.id)
 
-        // 模拟刚在 1 分钟前同步过：启动时模式依然在真正启动时同步，手动模式不同步
+        // 模拟刚在 1 分钟前同步过：打开时模式依然在真正启动时同步，手动模式不同步
         val before = System.currentTimeMillis() - 60_000L
         onStartSession.prefs.lastSyncAt = before
         manualSession.prefs.lastSyncAt = before
@@ -158,7 +159,7 @@ class SyncScheduleTest {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(20)
         }
-        assertTrue("启动时模式在 App 启动时应触发同步", onStartSession.prefs.lastSyncAt > before)
+        assertTrue("打开时模式在 App 启动时应触发同步", onStartSession.prefs.lastSyncAt > before)
         assertEquals("手动模式不应自动同步", before, manualSession.prefs.lastSyncAt)
 
         // 非全新启动（配置重建等）不得再次触发
@@ -170,6 +171,63 @@ class SyncScheduleTest {
             Thread.sleep(20)
         }
         assertEquals(afterFirstLaunch, onStartSession.prefs.lastSyncAt)
+    }
+
+    @Test
+    fun onAppForegroundRespectsOneHourCooldownAndMode() {
+        val onStartAcc = graph.addLocalAccount()
+        val bgAcc = graph.addLocalAccount()
+        val manualAcc = graph.addLocalAccount()
+        val onStartSession = graph.session(onStartAcc.id)!!
+        val bgSession = graph.session(bgAcc.id)!!
+        val manualSession = graph.session(manualAcc.id)!!
+
+        onStartSession.prefs.update { it.copy(syncMode = SyncMode.ON_START) }
+        bgSession.prefs.update { it.copy(syncMode = SyncMode.BACKGROUND) }
+        manualSession.prefs.update { it.copy(syncMode = SyncMode.MANUAL) }
+
+        // 距上次同步未满 1 小时：从后台切回前台不触发同步
+        val recent = System.currentTimeMillis() - 30 * 60_000L
+        onStartSession.prefs.lastSyncAt = recent
+        bgSession.prefs.lastSyncAt = recent
+        manualSession.prefs.lastSyncAt = recent
+
+        graph.onAppBackground()
+        graph.onAppForeground()
+        repeat(5) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+        assertEquals("冷却时间内打开时模式不应重复同步", recent, onStartSession.prefs.lastSyncAt)
+        assertEquals("冷却时间内后台模式不应重复同步", recent, bgSession.prefs.lastSyncAt)
+        assertEquals("手动模式不应自动同步", recent, manualSession.prefs.lastSyncAt)
+
+        // 距上次同步满 1 小时：打开时与后台模式在切回前台时自动同步，手动模式仍不同步
+        val stale = System.currentTimeMillis() - SyncEngine.FOREGROUND_SYNC_COOLDOWN_MS - 1_000L
+        onStartSession.prefs.lastSyncAt = stale
+        bgSession.prefs.lastSyncAt = stale
+        manualSession.prefs.lastSyncAt = stale
+
+        // 未经过后台时直接调用 onAppForeground（如冷启动紧随的 onStart）不应重复触发
+        graph.onAppForeground()
+        repeat(3) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+        assertEquals("未退到后台时不应由 onAppForeground 触发", stale, onStartSession.prefs.lastSyncAt)
+
+        // 退到后台再切回前台（含 Activity 重建后恢复）：超过 1 小时触发同步
+        graph.onAppBackground()
+        graph.syncOnAppStart(freshLaunch = false)
+        graph.onAppForeground()
+        val deadline = System.currentTimeMillis() + 3_000L
+        while ((onStartSession.prefs.lastSyncAt == stale || bgSession.prefs.lastSyncAt == stale) && System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+        assertTrue("超过 1 小时冷却后打开时模式切回前台应触发同步", onStartSession.prefs.lastSyncAt > stale)
+        assertTrue("超过 1 小时冷却后后台模式切回前台应触发同步", bgSession.prefs.lastSyncAt > stale)
+        assertEquals("手动模式切回前台仍不应自动同步", stale, manualSession.prefs.lastSyncAt)
     }
 
     @Test
@@ -201,10 +259,10 @@ class SyncScheduleTest {
         assertEquals(240, session.prefs.settings.value.syncIntervalMinutes)
         assertEquals(TimeUnit.HOURS.toMillis(4), workInfos(account.id).single().periodicityInfo?.repeatIntervalMillis)
 
-        // 改为“启动时”：隐藏后台间隔并取消后台任务
+        // 改为“打开时”：隐藏后台间隔并取消后台任务
         rule.onNodeWithText("后台刷新").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText("启动时").performClick()
+        rule.onAllNodesWithText("打开时").onLast().performClick()
         rule.waitForIdle()
         assertEquals(SyncMode.ON_START, session.prefs.settings.value.syncMode)
         rule.onNodeWithText("后台同步间隔").assertDoesNotExist()
