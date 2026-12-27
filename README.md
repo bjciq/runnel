@@ -15,7 +15,7 @@ export JAVA_HOME=<JDK 21> ANDROID_HOME=<Android SDK>
 ```
 APK 在 `app/build/outputs/apk/release/`。没有服务器时可以在登录页选“先用演示数据看看”。
 
-文档：`docs/SPEC.md`（规格与性能指标）、`docs/DEVICE.md`（真机性能测试）。
+文档：`AGENTS.md`（规格、架构与开发规范）、`docs/DEVICE.md`（真机性能测试）。
 
 ## 许可证
 GPL-3.0，全文见 `LICENSE`。使用的第三方开源项目（Apache-2.0 / MIT，均与 GPL-3.0 兼容）及其许可证全文，在 App 的 设置 → 开源许可 里。
